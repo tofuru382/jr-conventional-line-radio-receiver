@@ -708,8 +708,13 @@ test("the version dialog names the build", async (t) => {
   });
   assert.match(app.$("about-dialog").textContent, /ビルド 6ee67ce(?!0)/);
 });
+test("volume leveling is on unless turned off", async (t) => {
+  const fresh = await setup(t, { platformInfo: { android: true, soapy: false } });
+  assert.equal(fresh.$("auto-level").checked, true);
+  assert.equal(fresh.$("quick-level").checked, true);
+});
 test("volume leveling is remembered and raises quiet live audio", async (t) => {
-  const app = await setup(t, { platformInfo: { android: true, soapy: false } });
+  const app = await setup(t, { platformInfo: { android: true, soapy: false }, storage: { "jr-clrr.level": "off" } });
   const { $ } = app;
   // The checkbox and the wideband input figure no longer share an id.
   assert.equal($("level").tagName, "DD");
@@ -1609,7 +1614,8 @@ test("loading locks receiving controls and a removed saved profile selects and p
   assert.equal(ui.preferences.value.input.profile, "custom-east");
 });
 test("automatic selection plays the returned channel while a manual choice pins both views", async (t) => {
-  const ui = await setup(t);
+  // Exact samples: without leveling.
+  const ui = await setup(t, { storage: { "jr-clrr.level": "off" } });
   assert.equal(ui.$("channels-panel").open, false);
   assert.equal(ui.$("monitor-panel").open, false);
   assert.equal(ui.$("auto-select").checked, true);

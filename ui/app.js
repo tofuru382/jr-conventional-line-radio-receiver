@@ -2616,10 +2616,12 @@ function renderLive() {
 // The checkbox once shared its id with the "広帯域入力" figure, so the page
 // read the figure's (absent) checked state and never leveled.
 const levelKey = "jr-clrr.level";
+// On unless turned off: quiet speakers are otherwise hard to follow.
+$("auto-level").checked = true;
 try {
-  $("auto-level").checked = localStorage.getItem(levelKey) === "on";
+  $("auto-level").checked = localStorage.getItem(levelKey) !== "off";
 } catch {
-  // Not persisted; off by default.
+  // Not persisted; on by default.
 }
 function applyLeveling() {
   if (audioPlayer)
