@@ -16,8 +16,8 @@ const MAX_BUFFER_SECONDS = 1.5;
 // after a pause is re-measured quickly instead of inheriting the last gain.
 const BLOCK = 160; // 20 ms
 const TARGET = 0.125; // about −18 dBFS
-const GATE = 0.003; // about −50 dBFS: silence or hiss below
-const MAX_GAIN = 8;
+const GATE = 0.01; // about −40 dBFS: silence, hiss or murmur between words below
+const MAX_GAIN = 2.8; // +9 dB: a distant speaker comes up, codec artefacts stay soft
 const MIN_GAIN = 0.5;
 const RISE = 0.5; // per block: follow louder speech, turn down
 const FALL = 0.15; // per block: follow quieter speech

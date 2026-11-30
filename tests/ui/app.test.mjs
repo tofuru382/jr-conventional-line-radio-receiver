@@ -723,10 +723,10 @@ test("volume leveling is remembered and raises quiet live audio", async (t) => {
   $("listen").checked = true;
   await app.click("start");
   const id = status().selected_channel ?? presets[0].id;
-  const quiet = (index) => ({ channel: id, epoch: 0, index, pcm: Array(320).fill(300) });
+  const quiet = (index) => ({ channel: id, epoch: 0, index, pcm: Array(320).fill(600) });
   app.setSnapshot({ status: { ...status(), selected_channel: id }, audio: [quiet(0), quiet(1)] });
   await app.poll();
-  assert.deepEqual(app.playback.slice(-1), [300 / 32768]);
+  assert.deepEqual(app.playback.slice(-1), [600 / 32768]);
   // Turned on (here from the compact view): later frames play louder.
   $("quick-level").checked = true;
   $("quick-level").dispatchEvent(new app.w.Event("change"));
@@ -734,7 +734,7 @@ test("volume leveling is remembered and raises quiet live audio", async (t) => {
   assert.equal(app.w.localStorage.getItem("jr-clrr.level"), "on");
   app.setSnapshot({ status: { ...status(), selected_channel: id }, audio: [quiet(2), quiet(3)] });
   await app.poll();
-  assert.ok(app.playback.at(-1) > (300 / 32768) * 2);
+  assert.ok(app.playback.at(-1) > (600 / 32768) * 2);
 });
 test("receive targets, the monitored channel and auto-select survive reloading the preset", async (t) => {
   const app = await setup(t, { platformInfo: { android: true, soapy: false } });

@@ -281,10 +281,12 @@ pub mod leveler {
     const BLOCK: usize = 160;
     /// Target speech loudness (RMS, full scale = 1.0), about −18 dBFS.
     const TARGET: f32 = 0.125;
-    /// Below this the block is silence or hiss (about −50 dBFS): no boost.
-    const GATE: f32 = 0.003;
-    /// At most +18 dB; loud speech may be lowered to half.
-    const MAX_GAIN: f32 = 8.0;
+    /// Below this the block is silence, hiss or the synthesis's murmur
+    /// between words (about −40 dBFS): no boost.
+    const GATE: f32 = 0.01;
+    /// At most +9 dB, so a distant speaker comes up without the codec's
+    /// artefacts in their speech becoming loud; loud speech may be halved.
+    const MAX_GAIN: f32 = 2.8;
     const MIN_GAIN: f32 = 0.5;
     /// Per block: follow louder speech, and turn down.
     const RISE: f32 = 0.5;
@@ -373,7 +375,7 @@ pub mod leveler {
         }
     }
     /// Transparent at normal levels, approaches full scale smoothly.
-    pub(super) fn soft_limit(x: f32) -> i16 {
+    fn soft_limit(x: f32) -> i16 {
         let a = x.abs();
         let knee = 24576.0;
         let room = 8190.0;
@@ -387,88 +389,30 @@ pub mod leveler {
     }
 }
 
-/// Playback-only clarity: a high-pass at 220 Hz (rumble and the codec's
-/// boom) and +7 dB around 2.4 kHz, where consonants are and where decoded
-/// speech is weakest; no synthesized high frequencies. Peaks the boost would
-/// push past full scale are rounded off. Decoded and recorded PCM does not
-/// pass here.
+/// Playback-only DC rejection and gentle speech-presence emphasis. No
+/// synthesized high frequencies; decoded/recorded PCM does not pass here.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Default)]
 struct SpeechFilter {
-    stages: [Biquad; 2],
-}
-
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-impl Default for SpeechFilter {
-    fn default() -> Self {
-        Self {
-            stages: [
-                Biquad::high_pass(220.0, 0.707),
-                Biquad::peaking(2400.0, 7.0, 0.8),
-            ],
-        }
-    }
+    x: f32,
+    dc: f32,
+    low: f32,
+    high: f32,
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 impl SpeechFilter {
     fn process(&mut self, pcm: &mut [i16]) {
         for s in pcm {
-            let mut y = *s as f32;
-            for stage in &mut self.stages {
-                y = stage.process(y);
-            }
-            *s = leveler::soft_limit(y);
+            let x = *s as f32;
+            // First-order high-pass near 90 Hz, then a broad presence band.
+            self.dc = x - self.x + 0.932 * self.dc;
+            self.x = x;
+            self.low += 0.51 * (self.dc - self.low);
+            self.high += 0.89 * (self.dc - self.high);
+            let y = 0.86 * (self.dc + 0.35 * (self.high - self.low));
+            *s = y.round().clamp(-32768.0, 32767.0) as i16;
         }
-    }
-}
-
-/// A second-order section at the 8 kHz input rate (RBJ cookbook).
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-struct Biquad {
-    b: [f32; 3],
-    a: [f32; 2],
-    x: [f32; 2],
-    y: [f32; 2],
-}
-
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-impl Biquad {
-    fn new(b: [f64; 3], a: [f64; 3]) -> Self {
-        Self {
-            b: b.map(|v| (v / a[0]) as f32),
-            a: [(a[1] / a[0]) as f32, (a[2] / a[0]) as f32],
-            x: [0.0; 2],
-            y: [0.0; 2],
-        }
-    }
-    fn angle(hz: f64) -> (f64, f64) {
-        let w = 2.0 * std::f64::consts::PI * hz / INPUT_RATE as f64;
-        (w.sin(), w.cos())
-    }
-    fn high_pass(hz: f64, q: f64) -> Self {
-        let (sin, cos) = Self::angle(hz);
-        let alpha = sin / (2.0 * q);
-        Self::new(
-            [(1.0 + cos) / 2.0, -(1.0 + cos), (1.0 + cos) / 2.0],
-            [1.0 + alpha, -2.0 * cos, 1.0 - alpha],
-        )
-    }
-    fn peaking(hz: f64, db: f64, q: f64) -> Self {
-        let (sin, cos) = Self::angle(hz);
-        let alpha = sin / (2.0 * q);
-        let a = 10f64.powf(db / 40.0);
-        Self::new(
-            [1.0 + alpha * a, -2.0 * cos, 1.0 - alpha * a],
-            [1.0 + alpha / a, -2.0 * cos, 1.0 - alpha / a],
-        )
-    }
-    fn process(&mut self, x: f32) -> f32 {
-        let y = self.b[0] * x + self.b[1] * self.x[0] + self.b[2] * self.x[1]
-            - self.a[0] * self.y[0]
-            - self.a[1] * self.y[1];
-        self.x = [x, self.x[0]];
-        self.y = [y, self.y[0]];
-        y
     }
 }
 
@@ -952,30 +896,6 @@ mod tests {
     }
 
     #[test]
-    fn speech_filter_lifts_consonants_and_cuts_rumble() {
-        let level = |hz: f64| {
-            let mut pcm = tone(hz, 8000.0, 4000);
-            for s in &mut pcm {
-                *s /= 4;
-            }
-            let rms = |p: &[i16]| {
-                (p.iter().map(|&s| (s as f64).powi(2)).sum::<f64>() / p.len() as f64).sqrt()
-            };
-            let before = rms(&pcm[2000..]);
-            SpeechFilter::default().process(&mut pcm);
-            20.0 * (rms(&pcm[2000..]) / before).log10()
-        };
-        assert!(level(2400.0) > 6.0, "{}", level(2400.0));
-        assert!(level(500.0).abs() < 1.5, "{}", level(500.0));
-        assert!(level(80.0) < -12.0, "{}", level(80.0));
-        // A full-scale peak in the boosted band is rounded off, not wrapped.
-        let mut loud = tone(2400.0, 8000.0, 800);
-        SpeechFilter::default().process(&mut loud);
-        assert!(loud.iter().all(|&s| s.unsigned_abs() <= 32767));
-        assert!(loud[400..].iter().any(|&s| s > 28000));
-    }
-
-    #[test]
     fn equal_rates_pass_through() {
         let input = tone(440.0, 8000.0, 100);
         let mut r = Resampler::new(8000, 8000);
@@ -1088,7 +1008,7 @@ mod tests {
         let mut l = leveler::Leveler::default();
         l.process(&mut quiet);
         let tail = &quiet[12_000..];
-        assert!(rms(tail) > 0.03 * 0.707 * 3.0, "{}", rms(tail));
+        assert!(rms(tail) > 0.03 * 0.707 * 2.5, "{}", rms(tail));
         let mut loud = tone_at(0.95, 16_000);
         let mut l = leveler::Leveler::default();
         l.process(&mut loud);
@@ -1100,14 +1020,14 @@ mod tests {
     fn leveler_raises_a_quiet_transmission_within_a_quarter_second() {
         let mut quiet = tone_at(0.02, 8_000);
         leveler::Leveler::default().process(&mut quiet);
-        assert!(rms(&quiet[2_000..4_000]) > rms(&tone_at(0.02, 2_000)) * 4.0);
+        assert!(rms(&quiet[2_000..4_000]) > rms(&tone_at(0.02, 2_000)) * 2.5);
     }
 
     #[test]
     fn leveler_measures_each_transmission_afresh_after_a_pause() {
         let mut l = leveler::Leveler::default();
         l.process(&mut tone_at(0.02, 16_000));
-        assert!(l.gain() > 4.0);
+        assert!(l.gain() > 2.5);
         l.process(&mut vec![0; 8_000]);
         let loud = tone_at(0.5, 800);
         let mut out = loud.clone();
