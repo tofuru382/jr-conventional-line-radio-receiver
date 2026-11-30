@@ -20,6 +20,9 @@ pub const CONSERVATIVE_ERASURES: u32 = 1 << 5;
 /// Split the input into channels with one shared polyphase filter bank
 /// (jr_conventional_dsp::channelizer) instead of a front end per channel.
 pub const CHANNELIZER: u32 = 1 << 6;
+/// Run a channel's detectors only while something is on it (see
+/// `pipeline::QUIET_SECONDS`).
+pub const QUIET_CHANNELS: u32 = 1 << 7;
 
 pub const ALL: u32 = COMBINE
     | MARKER_TOLERANCE
@@ -27,7 +30,8 @@ pub const ALL: u32 = COMBINE
     | FLYWHEEL
     | WEIGHTED_DISTANCE
     | CONSERVATIVE_ERASURES
-    | CHANNELIZER;
+    | CHANNELIZER
+    | QUIET_CHANNELS;
 
 static FLAGS: AtomicU32 = AtomicU32::new(ALL);
 

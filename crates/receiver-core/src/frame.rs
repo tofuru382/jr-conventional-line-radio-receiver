@@ -286,6 +286,18 @@ impl Synchronizer {
             }
         }
     }
+    /// Moves past `bits` bits that were never demodulated (a quiet channel,
+    /// see [`crate::pipeline`]), so later offsets still count real time. What
+    /// is buffered goes too: no frame can be completed across the gap.
+    pub fn skip(&mut self, bits: u64) {
+        self.origin += self.bits.len() as u64 + bits;
+        self.bits.clear();
+        self.confidence.clear();
+        self.recent.clear();
+        self.locked = false;
+        self.failures = 0;
+        self.single_checked = self.origin;
+    }
     /// Offset below which this synchronizer will emit no further frame. While
     /// searching it still holds buffered bits from here, so frames it emits on
     /// acquiring start at or after this offset too.
@@ -300,6 +312,109 @@ impl Synchronizer {
             }
         }
         frames
+    }
+}
+
+/// Samples per symbol in the channel-filtered signal the [`Sniffer`] reads.
+const SNIFF_SPS: usize = 4;
+/// Samples from one frame marker to the next (a 128-bit segment).
+const SNIFF_SEGMENT: usize = 128 / 2 * SNIFF_SPS;
+/// Markers the [`Sniffer`] correlates: three frames.
+const SNIFF_MARKERS: usize = 9;
+const SNIFF_HISTORY: usize = 4096;
+
+/// Tells whether a JR signal is on a channel for a small part of what the
+/// detectors cost. Each one-symbol differential product of the channel-
+/// filtered signal (at every sample phase) is reduced to its phase and
+/// correlated with the frame markers of three consecutive frames. The score
+/// is the in-phase part of that correlation, 1 for a perfect match: a
+/// neighbouring channel's markers leak in rotated by its offset and score
+/// low, as does noise.
+pub struct Sniffer {
+    // The last three input samples (a short smoothing filter).
+    window: [crate::Complex32; 3],
+    // The smoothed sample one symbol back, per sample phase.
+    previous: [crate::Complex32; SNIFF_SPS],
+    // Unit differential products of the last 32 samples.
+    products: [crate::Complex32; 32],
+    // Per sample, the correlation with each marker (first, later ones).
+    partial: Vec<[f32; 2]>,
+    samples: usize,
+    // Each marker's last seven differential symbols (its first, masked out
+    // by MARKER_MASK as well, follows unknown data).
+    references: [[crate::Complex32; 7]; 2],
+}
+impl Default for Sniffer {
+    fn default() -> Self {
+        let reference = |marker: u16| {
+            std::array::from_fn(|k| {
+                let bits = marker >> (12 - 2 * k);
+                let sign = |bit: u16| if bit & 1 == 1 { -1.0 } else { 1.0 };
+                // MSB = (Im < 0), LSB = (Re < 0), as the detectors label.
+                crate::Complex32 {
+                    real: sign(bits) * std::f32::consts::FRAC_1_SQRT_2,
+                    imaginary: sign(bits >> 1) * std::f32::consts::FRAC_1_SQRT_2,
+                }
+            })
+        };
+        Self {
+            window: Default::default(),
+            previous: Default::default(),
+            products: Default::default(),
+            partial: vec![[0.0; 2]; SNIFF_HISTORY],
+            samples: 0,
+            references: [reference(MARKERS[0]), reference(MARKERS[1])],
+        }
+    }
+}
+impl Sniffer {
+    /// The best score in `samples` (channel-filtered, four per symbol).
+    pub fn push(&mut self, samples: &[crate::Complex32]) -> f32 {
+        // Frames open with marker 0, then marker 1 twice.
+        const KIND: [usize; 3] = [0, 1, 1];
+        let span = (SNIFF_MARKERS - 1) * SNIFF_SEGMENT + 7 * SNIFF_SPS + SNIFF_SPS;
+        let mut best = 0.0_f32;
+        for &raw in samples {
+            let n = self.samples;
+            self.window[n % 3] = raw;
+            let x = crate::Complex32 {
+                real: self.window.iter().map(|w| w.real).sum(),
+                imaginary: self.window.iter().map(|w| w.imaginary).sum(),
+            };
+            let before = std::mem::replace(&mut self.previous[n % SNIFF_SPS], x);
+            let real = x.real * before.real + x.imaginary * before.imaginary;
+            let imaginary = x.imaginary * before.real - x.real * before.imaginary;
+            let magnitude = (real * real + imaginary * imaginary).sqrt();
+            self.products[n % 32] = if magnitude > 1e-30 {
+                crate::Complex32 {
+                    real: real / magnitude,
+                    imaginary: imaginary / magnitude,
+                }
+            } else {
+                crate::Complex32::default()
+            };
+            let mut partial = [0.0_f32; 2];
+            for (kind, sum) in partial.iter_mut().enumerate() {
+                for (k, reference) in self.references[kind].iter().enumerate() {
+                    let product = self.products[(n + 32 - SNIFF_SPS * (6 - k)) % 32];
+                    *sum += product.real * reference.real + product.imaginary * reference.imaginary;
+                }
+            }
+            self.partial[n % SNIFF_HISTORY] = partial;
+            self.samples += 1;
+            if self.samples < span {
+                continue;
+            }
+            for first in 0..3 {
+                let mut score = 0.0;
+                for i in 0..SNIFF_MARKERS {
+                    let at = n + SNIFF_HISTORY - SNIFF_SEGMENT * (SNIFF_MARKERS - 1 - i);
+                    score += self.partial[at % SNIFF_HISTORY][KIND[(first + i) % 3]];
+                }
+                best = best.max(score);
+            }
+        }
+        best / (7 * SNIFF_MARKERS) as f32
     }
 }
 
@@ -588,5 +703,68 @@ mod tests {
         }
         assert!(frames.len() >= 3);
         assert!(frames.iter().all(|f| f.sync_matched));
+    }
+
+    // pi/4-DQPSK at four samples per symbol, `hz` off the channel centre;
+    // each step follows the detectors' labels (MSB = Im < 0, LSB = Re < 0).
+    fn modulate(dibits: &[u8], hz: f32) -> Vec<crate::Complex32> {
+        use std::f32::consts::{FRAC_PI_4, PI};
+        let mut phase = 0.0_f32;
+        let mut iq = Vec::new();
+        for &dibit in dibits {
+            phase += FRAC_PI_4 * [1.0, 3.0, -1.0, -3.0][dibit as usize];
+            for _ in 0..4 {
+                let angle = phase + 2.0 * PI * hz * iq.len() as f32 / 19_200.0;
+                iq.push(crate::Complex32 {
+                    real: angle.cos(),
+                    imaginary: angle.sin(),
+                });
+            }
+        }
+        iq
+    }
+
+    #[test]
+    fn the_sniffer_finds_frames_but_not_noise_or_a_neighbouring_channel() {
+        let mut seed = 0x2468_ace1;
+        let mut dibits = noise_dibits(300, &mut seed);
+        for _ in 0..6 {
+            dibits.extend(envelope_bits(&valid_voice()));
+        }
+        let score = |iq: &[crate::Complex32]| super::Sniffer::default().push(iq);
+        assert!(score(&modulate(&dibits, 0.0)) > 0.9);
+        // A small residual offset costs little.
+        assert!(score(&modulate(&dibits, 150.0)) > 0.8);
+        // The same frames leaking in from the next channel, 6.25 kHz away.
+        assert!(score(&modulate(&dibits, 6250.0)) < 0.5);
+        assert!(score(&modulate(&dibits, -6250.0)) < 0.5);
+        let noise: Vec<_> = noise_dibits(40_000, &mut seed)
+            .chunks(2)
+            .map(|pair| crate::Complex32 {
+                real: pair[0] as f32 - 1.5,
+                imaginary: pair[1] as f32 - 1.5,
+            })
+            .collect();
+        assert!(score(&noise) < 0.5);
+        assert!(score(&modulate(&noise_dibits(3000, &mut seed), 0.0)) < 0.5);
+    }
+
+    #[test]
+    fn skipped_bits_keep_frame_offsets_in_real_time() {
+        let mut seed = 0x1357_9bdf;
+        let mut sync = super::Synchronizer::default();
+        let mut frames = Vec::new();
+        for d in noise_dibits(500, &mut seed) {
+            sync.push(d, &mut frames);
+        }
+        sync.skip(10_000);
+        for _ in 0..4 {
+            for d in envelope_bits(&valid_voice()) {
+                sync.push(d, &mut frames);
+            }
+        }
+        assert!(!frames.is_empty());
+        assert_eq!(frames[0].bit_offset, 1000 + 10_000);
+        assert!(frames.iter().all(|f| (f.bit_offset - 11_000) % 384 == 0));
     }
 }

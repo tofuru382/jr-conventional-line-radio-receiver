@@ -1,7 +1,7 @@
 pub use crate::frame::Detector;
 use crate::{
     data::{Decoder, Format, Message, OperationReception, Stats},
-    frame::{Decodes, Frame, Merger, Synchronizer},
+    frame::{Decodes, Frame, Merger, Sniffer, Synchronizer},
     voice_frame, Complex32,
 };
 use jr_conventional_dsp::receiver::Dsp;
@@ -9,10 +9,35 @@ use jr_conventional_voice::receiver::Voice;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
-/// Seconds the alternate detector keeps running after the last frame lock:
-/// a call's pauses and fades are shorter, idle channels pay for the primary
-/// detector alone.
+/// Seconds the alternate detector keeps running after the last speech frame
+/// (on the passenger information channel: after the last frame lock): a
+/// call's pauses and fades are shorter. Channels without a call pay for the
+/// primary detector alone, which decodes their idle and data frames as well
+/// outside deep fades.
 const ALTERNATE_HOLD_SECONDS: f64 = 3.0;
+/// A channel with nothing on it is only mixed, filtered and searched for
+/// frame markers (see [`Sniffer`]): the detectors, about 95 % of what it
+/// costs otherwise, wait until the markers turn up. It is quiet when it has
+/// had no frame lock, no frame and no markers for [`QUIET_SECONDS`].
+const QUIET_SECONDS: f64 = 3.0;
+/// The [`Sniffer`] score that wakes a quiet channel. Noise and neighbouring
+/// channels stayed below 0.55 in a 22-channel field capture; channels the
+/// detectors decode reach it in most 40 ms blocks, the weakest in over half.
+const WAKE_SCORE: f32 = 0.6;
+/// Filtered samples (19.2 kS/s) a quiet channel keeps and demodulates first
+/// on waking, so a transmission is decoded from its start even when its
+/// markers took a few blocks to show.
+const PREROLL_SAMPLES: usize = 19_200 / 2;
+/// A quiet channel still runs its detectors for [`QUIET_SECONDS`] this often,
+/// in case a signal they could decode never scores high enough.
+const PROBE_SECONDS: f64 = 30.0;
+
+/// When a channel last had something on it (segment sample counts).
+#[derive(Default)]
+struct Quiet {
+    active_at: u64,
+    probed_at: u64,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChannelConfig {
@@ -51,6 +76,9 @@ pub struct Status {
     pub combined_frames: u64,
     /// Whether the alternate detector runs (it pauses on idle channels).
     pub alternate_running: bool,
+    /// Nothing on the channel: its detectors wait for frame markers (see
+    /// `QUIET_SECONDS`).
+    pub quiet: bool,
     /// Power after the channel filter (dB re full-scale IQ): this channel's
     /// own signal level, unlike `input_dbfs`, which covers the whole band.
     pub channel_dbfs: f64,
@@ -159,6 +187,8 @@ pub struct Pipeline {
     alternate_until: u64,
     // The session checked the IQ for non-finite samples (see trust_input).
     input_checked: bool,
+    quiet: Quiet,
+    sniffer: Sniffer,
     // Samples processed (at this pipeline's rate), and that count when the
     // correction last changed.
     processed: u64,
@@ -196,6 +226,8 @@ impl Pipeline {
             segment_samples: 0,
             alternate_until: 0,
             input_checked: false,
+            quiet: Quiet::default(),
+            sniffer: Sniffer::default(),
             processed: 0,
             retuned_at: 0,
             segment_time: None,
@@ -252,6 +284,8 @@ impl Pipeline {
         self.last_speech = None;
         self.segment_samples = 0;
         self.alternate_until = 0;
+        self.quiet.active_at = 0;
+        self.quiet.probed_at = 0;
         self.segment_time = None;
         self.history.clear();
         self.history_revision += 1;
@@ -263,6 +297,9 @@ impl Pipeline {
         self.status.constellation.clear();
         self.status.messages.clear();
         Ok(())
+    }
+    fn hold_alternate(&mut self) {
+        self.alternate_until = self.segment_samples + (ALTERNATE_HOLD_SECONDS * self.rate) as u64;
     }
     pub fn process(&mut self, iq: &[Complex32]) -> Result<Vec<Audio>, String> {
         self.process_observed(iq, |_| {})
@@ -294,16 +331,48 @@ impl Pipeline {
         self.dsp
             .set_alternate_active(self.segment_samples < self.alternate_until);
         self.segment_samples += iq.len() as u64;
-        let snap = if self.input_checked {
-            self.dsp
-                .process_dual_finite(iq, &mut self.dibits, &mut self.soft)
-        } else {
-            self.dsp
-                .process_dual(iq, &mut self.dibits, &mut self.soft)?
-        };
+        if !self.input_checked
+            && iq
+                .iter()
+                .any(|s| !s.real.is_finite() || !s.imaginary.is_finite())
+        {
+            return Err("IQ contains non-finite samples".into());
+        }
+        let filtered = self.dsp.filter_finite(iq);
         if let Some(level) = self.dsp.take_channel_power_db() {
             self.status.channel_dbfs = level;
         }
+        let pending = self.dsp.pending();
+        let score = self.sniffer.push(&pending[pending.len() - filtered..]);
+        let now = self.segment_samples;
+        let seconds = |s: f64| (s * self.rate) as u64;
+        if score >= WAKE_SCORE || self.sync.locked || self.alternate_sync.locked {
+            self.quiet.active_at = now;
+        }
+        let mut quiet = crate::tuning::on(crate::tuning::QUIET_CHANNELS)
+            && now.saturating_sub(self.quiet.active_at) >= seconds(QUIET_SECONDS);
+        if quiet && now.saturating_sub(self.quiet.probed_at) >= seconds(PROBE_SECONDS) {
+            self.quiet.probed_at = now;
+            self.quiet.active_at = now;
+            quiet = false;
+        }
+        self.status.quiet = quiet;
+        if quiet {
+            let symbols = self.dsp.skip(PREROLL_SAMPLES);
+            if symbols > 0 {
+                self.sync.skip(2 * symbols);
+                self.alternate_sync.skip(2 * symbols);
+            }
+            for stream in 0..2 {
+                self.dibits[stream].clear();
+                self.soft[stream].clear();
+            }
+        }
+        let snap = if quiet {
+            self.dsp.snapshot()
+        } else {
+            self.dsp.demodulate_dual(&mut self.dibits, &mut self.soft)
+        };
         // The carrier loop follows a correction step within a few hundred
         // symbols; half a second leaves a wide margin.
         if !self.status.correction_settled
@@ -327,12 +396,15 @@ impl Pipeline {
         let frames = self.merger.release(settled, false, Decoded::of);
         // Frame lock, not carrier lock: the sequence detector's carrier loop
         // reports lock on plain noise as well.
-        if self.sync.locked || self.alternate_sync.locked {
-            self.alternate_until =
-                self.segment_samples + (ALTERNATE_HOLD_SECONDS * self.rate) as u64;
+        let locked = self.sync.locked || self.alternate_sync.locked;
+        if locked && self.config.format == Format::Common {
+            self.hold_alternate();
+        }
+        if !frames.is_empty() {
+            self.quiet.active_at = self.segment_samples;
         }
         self.status.alternate_running = self.dsp.alternate_running();
-        self.status.carrier_locked = snap.carrier_locked != 0;
+        self.status.carrier_locked = !quiet && snap.carrier_locked != 0;
         self.status.frequency_error_hz = snap.frequency_offset_hz;
         self.status.frame_locked = self.sync.locked || self.alternate_sync.locked;
         if let Some(dbfs) = info.dbfs {
@@ -397,6 +469,7 @@ impl Pipeline {
         let corrected_bits = speech.as_ref().map(|s| s.corrected_bits);
         let payload = speech.as_ref().map(|s| s.payload);
         if let Some(ref s) = speech {
+            self.hold_alternate();
             self.last_speech = Some(frame.bit_offset);
             self.status.voice_frames += 1;
             self.status.corrected_bits += s.corrected_bits as u64;

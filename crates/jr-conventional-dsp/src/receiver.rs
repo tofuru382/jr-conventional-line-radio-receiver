@@ -108,6 +108,51 @@ impl Dsp {
         }
         self.0.snapshot()
     }
+    /// [`Self::process_dual_finite`] in two stages, so that a quiet channel
+    /// pays for the first only: mixing and channel filtering of `iq` (input
+    /// the caller checked to be finite). Returns the filtered samples added;
+    /// [`Self::take_channel_power_db`] then tells their power.
+    pub fn filter_finite(&mut self, iq: &[Complex32]) -> usize {
+        self.0.filter(iq)
+    }
+    /// The second stage: demodulates everything filtered so far.
+    pub fn demodulate_dual(
+        &mut self,
+        bits: &mut [Vec<u8>; 2],
+        soft: &mut [Vec<[u8; 2]>; 2],
+    ) -> Snapshot {
+        let capacity = self.0.pending().len() + 4;
+        for b in bits.iter_mut() {
+            b.resize(capacity, 0);
+        }
+        for q in soft.iter_mut() {
+            q.resize(capacity, [0, 0]);
+        }
+        let [b0, b1] = bits;
+        let [q0, q1] = soft;
+        let count = self.0.demodulate_dual([b0, b1], [q0, q1]);
+        for b in bits.iter_mut() {
+            b.truncate(count);
+        }
+        for q in soft.iter_mut() {
+            q.truncate(count);
+        }
+        self.0.snapshot()
+    }
+    /// The filtered samples the second stage has not taken yet, oldest
+    /// first (four per symbol).
+    pub fn pending(&self) -> &[Complex32] {
+        self.0.pending()
+    }
+    /// Carrier and symbol counters as the last demodulation left them.
+    pub fn snapshot(&self) -> Snapshot {
+        self.0.snapshot()
+    }
+    /// Instead of the second stage: drops what was filtered except the last
+    /// `keep` samples and returns the symbol periods dropped.
+    pub fn skip(&mut self, keep: usize) -> u64 {
+        self.0.skip(keep)
+    }
     /// Channel-filtered signal power since the last call (dB re full scale).
     pub fn take_channel_power_db(&mut self) -> Option<f64> {
         self.0.take_channel_power_db()

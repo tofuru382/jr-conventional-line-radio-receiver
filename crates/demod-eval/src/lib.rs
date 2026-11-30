@@ -856,6 +856,7 @@ pub fn parse_features(value: &str) -> Result<u32, String> {
             "weighted-distance" => WEIGHTED_DISTANCE,
             "conservative-erasures" => CONSERVATIVE_ERASURES,
             "channelizer" => CHANNELIZER,
+            "quiet-channels" => QUIET_CHANNELS,
             other => return Err(format!("unknown feature {other}")),
         })
     };
