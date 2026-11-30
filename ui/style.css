@@ -738,12 +738,6 @@ tr.selected {
 .channel-error {
   color: var(--danger);
 }
-.table-note {
-  color: var(--muted);
-  font-size: 0.75rem;
-  padding: 16px 22px;
-  line-height: 1.8;
-}
 .frequency-heading {
   padding: 0 22px 22px;
 }
@@ -800,11 +794,6 @@ canvas {
   border-radius: var(--radius-control);
   background: var(--inset);
   border: 1px solid var(--line);
-}
-figcaption {
-  color: var(--muted);
-  font-size: 0.75rem;
-  margin-block-start: 10px;
 }
 .recording {
   margin-block: 20px;
@@ -908,11 +897,6 @@ figcaption {
 }
 .monitor-selection {
   padding: 16px 22px;
-}
-#selection-hint {
-  color: var(--muted);
-  font-size: var(--text-caption);
-  overflow-wrap: anywhere;
 }
 .recording-info {
   padding: 12px 22px 20px;
@@ -1289,8 +1273,7 @@ body:has(#about-dialog[open]) {
   }
   .source-foot,
   .section-title,
-  .panel-summary,
-  .table-note {
+  .panel-summary {
     padding: 16px;
   }
   .channel-toolbar {
@@ -1455,11 +1438,6 @@ body:has(#about-dialog[open]) {
   font-weight: 600;
   overflow-wrap: anywhere;
 }
-.operation-note {
-  padding: 12px 22px 18px;
-  color: var(--muted);
-  font-size: var(--text-caption);
-}
 .operation-footnote {
   display: flex;
   justify-content: space-between;
@@ -1545,8 +1523,6 @@ body:has(#about-dialog[open]) {
 }
 
 /* A route choice is a draft until its frequency preview is applied. */
-.route-feedback:empty { display: none; }
-.route-feedback { margin-block: 0 16px; color: var(--muted); overflow-wrap: anywhere; }
 #route-dialog {
   width: min(62rem, calc(100% - 32px));
   max-width: none;
@@ -1570,7 +1546,7 @@ body:has(#route-dialog[open]) { overflow: hidden; }
 .route-content { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 24px; padding: 0 24px 24px; overflow: auto; min-height: 0; overscroll-behavior: contain; }
 .route-search-pane, .route-preview { min-width: 0; }
 .route-search-pane > label { display: grid; gap: 6px; margin-block-end: 16px; }
-.route-search-pane .muted, .route-preview .muted, .route-scope-note { font-size: var(--text-caption); }
+.route-search-pane .muted, .route-preview .muted { font-size: var(--text-caption); }
 #route-result-count { margin-block: 12px 8px; font-variant-numeric: tabular-nums; }
 #route-results, #route-chosen, #route-frequencies { list-style: none; padding: 0; margin: 0; }
 #route-results { max-height: 26rem; overflow: auto; overscroll-behavior: contain; border: 1px solid var(--control-border); border-radius: var(--radius-control); padding: 4px; }
@@ -1594,7 +1570,6 @@ body:has(#route-dialog[open]) { overflow: hidden; }
 #route-frequencies li { display: grid; gap: 2px; padding-block: 8px; }
 #route-frequencies bdi { font-variant-numeric: tabular-nums; font-weight: 600; }
 #route-frequencies span { font-size: var(--text-caption); color: var(--muted); overflow-wrap: anywhere; }
-.route-scope-note { margin-block: 16px; color: var(--muted); }
 .route-empty { padding: 16px; background: var(--surface-raised); border-radius: var(--radius-control); overflow-wrap: anywhere; }
 .route-empty button { margin-block-start: 12px; }
 .route-actions { flex-shrink: 0; padding: 16px 24px 24px; border-block-start: 1px solid var(--line); background: var(--surface); }
@@ -1896,7 +1871,7 @@ button.stop {
 }
 
 /* Empty status and hint lines take no room. */
-:is(#selection-hint, #recording-summary, #data-status, #route-common-hint, #operation-empty-hint,
+:is(#recording-summary, #data-status, #route-common-hint, #message-scope, #operation-empty-hint,
   #driver-hint, #recordings-status, #route-effect, .field-hint):empty {
   display: none;
 }
@@ -2031,7 +2006,6 @@ button.stop {
 .compact .recording,
 .compact #recordings-browser,
 .compact .workspace-navigation,
-.compact #route-feedback,
 .compact .workspace,
 .compact footer,
 .compact .topbar .eyebrow {
@@ -2820,11 +2794,8 @@ main,
   gap: var(--gap);
 }
 /* Specific enough to undo each pane's own margins (".compact .live-panel"). */
-:root :is(main, .workspace, .workspace-tools) > :is(.card, .overview, .error, .workspace, .workspace-tools, .workspace-navigation, .route-feedback, footer) {
+:root :is(main, .workspace, .workspace-tools) > :is(.card, .overview, .error, .workspace, .workspace-tools, .workspace-navigation, footer) {
   margin-block: 0;
-}
-#route-feedback:empty {
-  display: none;
 }
 
 /* Pane titles: one size, one colour, at the pane's inset. */
@@ -2870,7 +2841,6 @@ main,
 :is(
     fieldset,
     .source-foot,
-    .table-note,
     .channel-toolbar,
     .filter-note,
     .preset-feedback,
@@ -2883,7 +2853,6 @@ main,
     .recording-controls,
     .recording-info,
     .operation-times,
-    .operation-note,
     .operation-footnote,
     .recordings-body,
     .iq-capture,

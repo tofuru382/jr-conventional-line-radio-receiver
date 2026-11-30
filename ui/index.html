@@ -106,7 +106,6 @@
             ><bdi id="band-high">352.66875</bdi> <small>MHz</small>
           </p>
           <div id="band-map" class="band-map" role="group" aria-label="受信帯域の波（押すとその波を聴きます）"></div>
-          <p id="band-note">22 波　音声とデータを並列復号</p>
         </div>
         <dl class="totals">
           <div>
@@ -284,9 +283,6 @@
           <label id="bias-group" class="check-field" for="bias-tee"
             ><input id="bias-tee" type="checkbox" />Bias-T（アンテナ・LNA に給電）</label
           >
-          <p id="live-tuning-hint" class="field-hint" hidden>
-            受信中もゲイン・周波数補正・Bias-T は変更でき、すぐに反映されます。
-          </p>
         </fieldset>
         <div class="source-foot">
           <span id="capture-info">中心 352.603125 MHz</span
@@ -385,7 +381,6 @@
           <span id="audio-state" class="muted">音声待機</span>
         </div>
       </div>
-      <p id="route-feedback" class="route-feedback" role="status"></p>
       <div class="workspace">
         <div class="workspace-tools">
           <details id="channels-panel" class="card channels panel-disclosure">
@@ -490,9 +485,6 @@
               <button id="clear-search">検索を解除</button>
             </div>
             <p id="search-status" class="sr-only" role="status"></p>
-            <div class="table-note" id="preset-note">
-              割当情報を読み込み中です。件数は受信開始からの累計です。
-            </div>
           </details>
           <details id="monitor-panel" class="card monitor panel-disclosure">
             <summary id="monitor-title" class="panel-summary">
@@ -505,10 +497,8 @@
                   id="auto-select"
                   type="checkbox"
                   checked
-                  aria-describedby="selection-hint"
                 />自動選択</label
               >
-              <p id="selection-hint" role="status"></p>
             </div>
             <div class="frequency-heading">
               <p>
@@ -562,7 +552,6 @@
                   role="img"
                   aria-label="差動シンボル分布。数値での品質指標は EVM と残留周波数に表示。"
                 ></canvas>
-                <figcaption>π/4-DQPSK<br />4,800 symbols/s</figcaption>
               </figure>
             </div>
             <div class="audio-controls">
@@ -592,22 +581,18 @@
         </div>
         <section class="card operation-monitor" aria-labelledby="operation-title">
           <div class="section-title">
-            <div>
-              <h2 id="operation-title" tabindex="-1">運行把握モニタ</h2>
-              <p>線区別の遅延・在線情報</p>
-            </div>
+            <h2 id="operation-title" tabindex="-1">運行把握モニタ</h2>
             <span id="operation-state" class="badge" role="status">情報待ち</span>
           </div>
           <div id="operation-empty" class="empty compact">
             <h3 id="operation-empty-title">線区別の情報はまだありません</h3>
-            <p id="operation-empty-hint">共用波を含めて受信を開始してください。</p>
+            <p id="operation-empty-hint"></p>
             <a href="#channels-title">受信チャンネルを確認</a>
           </div>
           <div id="operation-content" hidden>
             <dl class="operation-times">
               <div><dt id="operation-received-label">最終受信日時</dt><dd id="operation-received-time">不明</dd></div>
             </dl>
-            <p class="operation-note">受信日時（日本時間）。現在の運行状況とは限りません。</p>
             <table class="operation-table">
               <caption class="sr-only">電文に含まれる線区別の遅延と在線数。不明は未提供の値です。</caption>
               <thead><tr>
@@ -633,7 +618,7 @@
             <a href="#channels-title">チャンネルを選ぶ</a>
           </div>
           <div class="message-toolbar">
-            <span id="message-scope">選択波の最新 128 件まで</span
+            <span id="message-scope"></span
             ><button id="pause-messages" aria-pressed="false">
               更新を一時停止
             </button>
@@ -720,7 +705,6 @@
           >
           <button id="iq-capture" type="button" disabled>IQ を保存</button>
         </div>
-        <p id="iq-capture-hint" class="field-hint"></p>
         <p id="iq-capture-status" class="field-hint" role="status"></p>
         <div id="iq-files" class="iq-files"></div>
       </div>
@@ -749,12 +733,10 @@
           <section class="route-preview" aria-labelledby="route-preview-title">
             <div class="route-preview-heading"><h3 id="route-preview-title">受信対象の確認</h3><button id="route-clear" type="button">選択を解除</button></div>
             <p id="route-selected-count" class="route-selection-count" role="status">0 区間　0 波</p>
-            <p id="route-chosen-empty" class="muted">選択した区間がここに表示されます。</p>
             <ul id="route-chosen" aria-label="選択した区間" role="list"></ul>
             <label class="check-label route-common-label" for="route-common"><input id="route-common" type="checkbox" aria-describedby="route-common-hint" />旅客一斉情報も受信</label>
             <p id="route-common-hint" class="muted"></p>
             <ul id="route-frequencies" aria-label="適用する周波数" role="list"></ul>
-            <p class="route-scope-note">同じ周波数の別路線も受信します。</p>
           </section>
         </div>
         <div class="route-actions">

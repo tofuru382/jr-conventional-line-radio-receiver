@@ -503,25 +503,12 @@ function megabytes(bytes) {
 function iqReplayable() {
   return Boolean($("input-kind").querySelector('option[value="wave"]'));
 }
-function iqRate() {
-  return (running && lastSnapshot?.sample_rate) || Number($("rate").value) || 0;
-}
 function renderIqCapture() {
   const receiving = running && lastSnapshot?.state === "receiving";
   const saving = iqCapture?.state === "saving";
   $("iq-capture").disabled = !native || busy || !receiving || saving;
   $("iq-seconds").disabled = !native || saving;
   $("iq-capture").textContent = saving ? "保存中…" : "IQ を保存";
-  const bytes = iqRate() * Number($("iq-seconds").value) * 4;
-  const size = bytes ? `約 ${megabytes(bytes)}` : "";
-  const hint = !native
-    ? ""
-    : `受信中の電波をそのまま保存します${size ? `（${size}）` : ""}。${
-        iqReplayable() ? "入力方式「IQ WAV ファイル」で再生できます。" : "保存先の IQ フォルダーから、解析用に送れます。"
-      }${
-        bytes > 100e6 ? "サンプルレートが高いため大きなファイルになります。" : ""
-      }`;
-  if ($("iq-capture-hint").textContent !== hint) $("iq-capture-hint").textContent = hint;
   const c = iqCapture;
   const status = iqMessage
     ? iqMessage
@@ -728,10 +715,6 @@ const routePicker = new RoutePicker(document, async (preset, selection) => {
   enabled = new Set(selection.channels.map((c) => c.id));
   saveSelection();
   // Reception targets do not change the listener's manual audio selection.
-  const names = selection.routes.slice(0, 2).map((r) => `${r.line}（${r.section}）`).join("、");
-  const more = selection.routes.length > 2 ? ` ほか${selection.routes.length - 2}区間` : "";
-  $("route-feedback").textContent =
-    `${names}${more}　${enabled.size} 波を受信対象にしました。「受信を開始」で受信します。`;
   setControls();
   filterRows();
   await persistPreferences();
@@ -959,9 +942,7 @@ async function restorePreferences(initial = false) {
     $("region").replaceChildren(option);
     buildRows();
     $("band-low").textContent = $("band-high").textContent = "—";
-    $("band-note").textContent = "プリセット未読込";
     $("all-label").textContent = "受信チャンネル未読込";
-    $("preset-note").textContent = "プリセットファイルを確認してください。";
     showPresetError(error);
   }
   renderPresetSource();
@@ -1022,7 +1003,6 @@ function lockSettings() {
   }
   // The automatic method only matters with the gain left automatic.
   if ($("gain").value.trim() !== "") $("gain-auto").disabled = true;
-  $("live-tuning-hint").hidden = !live;
   renderPpmSuggestion();
   renderGainStatus(lastSnapshot?.gain);
 }
@@ -1063,7 +1043,6 @@ function setControls() {
       check.checked = enabled.has(id);
     }
   }
-  renderSelectionMode();
   renderChannelStates();
   $("channel-count").textContent =
     `${presetCatalog.find((p) => p.id === activePresetId)?.label ?? "プリセット未読込"}　${enabled.size} 波を選択　${running ? "同時処理中" : "待機"}`;
@@ -1286,18 +1265,10 @@ function restoreSelection() {
   if (ids.has(saved.selected)) selected = saved.selected;
   if (typeof saved.automatic === "boolean") {
     $("auto-select").checked = saved.automatic;
-    renderSelectionMode();
   }
-}
-function renderSelectionMode() {
-  const automatic = $("auto-select").checked;
-  const hint = automatic ? "" : "手動で選んだ波に固定中";
-  if ($("selection-hint").textContent !== hint)
-    $("selection-hint").textContent = hint;
 }
 $("auto-select").addEventListener("change", () => {
   selectionRevision++;
-  renderSelectionMode();
   saveSelection();
   syncNativeMonitor();
 });
@@ -1349,22 +1320,17 @@ function renderRecording() {
   if ($("recording-state").textContent !== label)
     $("recording-state").textContent = label;
   $("recording-state").classList.toggle("active", active);
+  // What was saved; the badge tells the state.
   const summary =
-    s.state === "idle"
-      ? recordingEnabled
-        ? "受信を始めると保存します"
-        : ""
-      : s.discarded
-        ? "通話がなかったため保存しませんでした"
-        : s.state === "recording" && !saved
-          ? "通話を待っています"
-          : [
-              `WAV ${s.files} 件　${(s.pcm_samples / 8000).toFixed(1)} 秒`,
-              s.raw_frames ? `生フレーム ${s.raw_frames} 件` : "",
-              s.data_messages ? `データ電文 ${s.data_messages} 件` : "",
-            ]
-              .filter(Boolean)
-              .join("　");
+    s.state === "idle" || s.discarded || !saved
+      ? ""
+      : [
+          `WAV ${s.files} 件　${(s.pcm_samples / 8000).toFixed(1)} 秒`,
+          s.raw_frames ? `生フレーム ${s.raw_frames} 件` : "",
+          s.data_messages ? `データ電文 ${s.data_messages} 件` : "",
+        ]
+          .filter(Boolean)
+          .join("　");
   $("recording-summary").textContent = summary;
   if (s.discarded) $("recording-output").hidden = true;
   else if (s.directory) {
@@ -1531,7 +1497,6 @@ function receiveCheck(c) {
   );
   check.addEventListener("change", () => {
     check.checked ? enabled.add(c.id) : enabled.delete(c.id);
-    $("route-feedback").textContent = "";
     saveSelection();
     setControls();
   });
@@ -1683,7 +1648,6 @@ function select(id, manual = false) {
   if (manual) {
     selectionRevision++;
     $("auto-select").checked = false;
-    renderSelectionMode();
   }
   if (selected !== id) resetAudio();
   selected = id;
@@ -1925,7 +1889,6 @@ async function loadPresets(applyTuning = false) {
     resetAudio();
     channels = next;
     activePresetId = id;
-    $("route-feedback").textContent = "";
     clearError();
     for (const metric of [
       "total-locked",
@@ -1946,9 +1909,7 @@ async function loadPresets(applyTuning = false) {
     $("band-high").textContent = (
       Math.max(...channels.map((c) => c.frequency_hz)) / 1e6
     ).toFixed(5);
-    $("band-note").textContent = `割当 ${channels.length} 波`;
     $("all-label").textContent = `全 ${channels.length} 波を受信`;
-    $("preset-note").textContent = preset.note;
     $("capture-info").textContent = `中心 ${$("center").value} MHz`;
     $("progress").textContent = "";
     $("state").textContent = "停止中";
@@ -2046,7 +2007,6 @@ $("device").addEventListener("change", () => {
 $("scan").addEventListener("click", scan);
 $("region").addEventListener("change", () => loadPresets(true).catch(fail));
 $("all").addEventListener("change", () => {
-  $("route-feedback").textContent = "";
   enabled = new Set($("all").checked ? channels.map((c) => c.id) : []);
   for (const [id, r] of rows) r.check.checked = enabled.has(id);
   saveSelection();
@@ -2464,7 +2424,7 @@ function updatePause() {
   $("pause-messages").setAttribute("aria-pressed", String(messagesPaused));
   $("message-scope").textContent = messagesPaused
     ? "表示を一時停止中　受信と復号は継続"
-    : "選択波の最新 128 件まで";
+    : "";
 }
 $("pause-messages").addEventListener("click", () => {
   messagesPaused = !messagesPaused;

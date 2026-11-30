@@ -35,7 +35,7 @@ export class OperationMonitorView {
       this.text("operation-state", available ? "情報待ち" : "受信対象なし");
       this.text("operation-empty-title", available ? "線区別の情報はまだありません" : "共用波が受信対象にありません");
       this.text("operation-empty-hint", available
-        ? running ? "" : "共用波を含めて受信を開始してください。"
+        ? ""
         : "チャンネル一覧で共用波（一斉形式）を受信対象にしてください。");
       return;
     }

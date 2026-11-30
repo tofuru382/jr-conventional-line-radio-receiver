@@ -447,7 +447,7 @@ test("Android layout has the route picker but no search, only the detailed list,
   const { $ } = app;
   assert.ok(app.w.document.documentElement.classList.contains("android"));
   assert.equal($("route-open").hidden, false);
-  assert.equal($("route-feedback").hidden, false);
+  assert.equal($("route-feedback"), null);
   assert.equal($("channel-search").closest("label").hidden, true);
   assert.equal($("view-detailed").closest(".view-switch").hidden, true);
   assert.equal($("channels-table").hidden, false);
@@ -501,7 +501,7 @@ test("a saving session without any call reports that nothing was saved", async (
   await app.click("record-start");
   await app.poll();
   assert.equal($("recording-state").textContent, "保存中");
-  assert.equal($("recording-summary").textContent, "通話を待っています");
+  assert.equal($("recording-summary").textContent, "");
   app.setRecording({
     state: "completed", options: { audio: true, raw_frames: false, data_messages: false },
     files: 0, pcm_samples: 0, raw_frames: 0, data_messages: 0, error: null,
@@ -509,7 +509,7 @@ test("a saving session without any call reports that nothing was saved", async (
   });
   await app.poll();
   assert.equal($("recording-state").textContent, "通話なし");
-  assert.equal($("recording-summary").textContent, "通話がなかったため保存しませんでした");
+  assert.equal($("recording-summary").textContent, "");
   assert.equal($("recording-output").hidden, true);
 });
 test("the app is based on v1.8 and has no voice decoder choice", async (t) => {
@@ -813,11 +813,10 @@ test("IQ capture saves for the chosen length with progress, then lists, replays 
   const rows = () => [...$("iq-files").querySelectorAll(".iq-file")];
   assert.equal(rows().length, 1);
   assert.equal(rows()[0].querySelector(".iq-file-name").textContent, "11/23 15:11:12　352.603125 MHz・240 kS/s・9.6 MB");
-  // Only while receiving; the hint gives the size for the chosen length.
+  // Only while receiving, and without an explanation.
   assert.equal($("iq-capture").disabled, true);
-  assert.match($("iq-capture-hint").textContent, /約 9\.6 MB/);
+  assert.equal($("iq-capture-hint"), null);
   await app.change("iq-seconds", "30");
-  assert.match($("iq-capture-hint").textContent, /約 28\.8 MB/);
   await app.click("start");
   await app.poll();
   assert.equal($("iq-capture").disabled, false);
@@ -896,7 +895,6 @@ test("IQ captures replay on desktop; Android keeps them to send on, without an I
   assert.deepEqual([...desktop.$("iq-files").querySelectorAll("button")].map((b) => b.textContent), ["この IQ で受信", "削除"]);
   const preview = await setup(t, { native: false });
   assert.equal(preview.$("iq-capture-group").hidden, true);
-  assert.match(desktop.$("iq-capture-hint").textContent, /入力方式「IQ WAV ファイル」で再生できます/);
   // Android: the capture, but no IQ WAV input to replay it with, so no
   // replay key (it used to leave no input chosen); a run saved with that
   // input comes back on the built-in driver.
@@ -911,7 +909,6 @@ test("IQ captures replay on desktop; Android keeps them to send on, without an I
   const android = await setup(t, { platformInfo: { android: true, soapy: false }, preferences, configureConnection: false, iqFiles: [file] });
   assert.equal(android.$("iq-capture-group").hidden, false);
   assert.deepEqual([...android.$("iq-files").querySelectorAll("button")].map((b) => b.textContent), ["削除"]);
-  assert.match(android.$("iq-capture-hint").textContent, /解析用に送れます/);
   assert.equal(android.$("input-kind").querySelector('option[value="wave"]'), null);
   assert.equal(android.$("input-kind").value, "usb");
 });
@@ -926,7 +923,6 @@ test("Android chooses receive targets by route", async (t) => {
   await app.click("route-apply");
   assert.equal($("route-dialog").open, false);
   assert.equal($("total-enabled").textContent, "4");
-  assert.match($("route-feedback").textContent, /4 波を受信対象にしました/);
 });
 test("Mac uses the simplified layout but keeps SoapySDR, pickers and Web Audio", async (t) => {
   const app = await setup(t, {
@@ -1638,7 +1634,6 @@ test("automatic selection plays the returned channel while a manual choice pins 
   );
   ui.$("channels-simple").children[0].querySelector(".channel-select").click();
   assert.equal(ui.$("auto-select").checked, false);
-  assert.match(ui.$("selection-hint").textContent, /固定中/);
   await ui.poll(); // even an automatic recommendation cannot overwrite manual mode
   assert.equal(ui.$("selected-frequency").textContent, "352.53750");
   assert.equal(
@@ -2223,7 +2218,6 @@ test("default source requires a user endpoint; filtering never removes active ch
     assert.equal(ui.$(id).disabled, true, id);
   await ui.poll();
   for (const id of ["gain", "ppm", "bias-tee"]) assert.equal(ui.$(id).disabled, false, id);
-  assert.equal(ui.$("live-tuning-hint").hidden, false);
   assert.equal(ui.w.document.activeElement.id, "start");
   await ui.poll();
   assert.equal(ui.$("total-locked").textContent, "3");
