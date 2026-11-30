@@ -602,58 +602,20 @@ test("a failed session's error does not come back after switching input or start
   assert.match($("error").textContent, /ドングルを開けません/);
   assert.doesNotMatch($("error").textContent, /RTL-TCP/);
 });
-test("a lost dongle's error is one plain line; its diagnosis is kept for the version dialog with the log", async (t) => {
+test("a lost dongle's error is one plain line, and the version dialog keeps no log or diagnosis", async (t) => {
   const app = await setup(t, { platformInfo: { android: true, soapy: false } });
   const { $ } = app;
-  assert.equal($("about-copy-log").hidden, false);
-  assert.equal($("about-lost").hidden, true);
+  for (const id of ["about-copy-log", "about-log", "about-lost", "about-lost-title"]) assert.equal($(id), null);
   let asked = 0;
-  app.w.JrAndroid = {
-    setReceiving() {},
-    requestUsb: () => "ok",
-    usbDiagnosis: () => (asked++, "スマホが USB の切断を検出（63 秒前） · 今は USB 機器なし · 電池 41.5℃ 48%"),
-    usbLog: () => "1500\tAndroid: USB 機器が外れました（0bda:2838）· 電池 41.5℃ 48%",
-  };
+  app.w.JrAndroid = { setReceiving() {}, requestUsb: () => "ok", usbDiagnosis: () => (asked++, "x") };
   await app.click("start");
   const lost =
     "USB: ドングルから 5 秒間データが届きません［ゲイン変更の 0.4 秒後］（60 秒間待ちましたが、ドングルが戻りませんでした。挿し直してから受信を開始してください）［再接続 3 回失敗: USB: ドングルを初期化できません (control transfer timed out)］";
   app.setSnapshot({ status: { ...status(), running: false, state: "failed", error: lost }, audio: [] });
   await app.poll();
-  await app.poll();
   assert.equal($("error").textContent, "ドングルが外れました。挿し直してから受信を開始してください。");
-  // The phone is asked once per error, not on every poll.
-  assert.equal(asked, 1);
-  assert.equal($("about-lost").hidden, false);
-  assert.equal(
-    $("about-lost").textContent.split("\n")[1],
-    "データが止まった · ゲイン変更の 0.4 秒後 · 再接続 3 回失敗: USB: ドングルを初期化できません (control transfer timed out) · スマホが USB の切断を検出（63 秒前） · 今は USB 機器なし · 電池 41.5℃ 48%",
-  );
-  assert.match(app.w.localStorage.getItem("jr-clrr.usb-diagnosis"), /ゲイン変更の 0\.4 秒後/);
-  // The log: driver and Android notes in time order, shown and copied.
-  let copied = null;
-  Object.defineProperty(app.w.navigator, "clipboard", {
-    configurable: true,
-    value: { writeText: async (text) => void (copied = text) },
-  });
-  $("about-copy-log").click();
-  await tick();
-  await tick();
-  await tick();
-  assert.equal($("about-log").hidden, false);
-  assert.equal(copied, $("about-log").value);
-  const lines = copied.split("\n");
-  assert.match(lines[0], /^JR-CLRR For Android v1\.8\.0/);
-  assert.match(lines[1], /^前回の切断: .*ゲイン変更の 0\.4 秒後/);
-  assert.ok(lines.some((l) => /Android: USB 機器が外れました/.test(l)));
-  assert.equal($("about-copy-log").textContent, "コピーしました");
-  // Other errors get no diagnosis either: the kept one stays.
-  app.setSnapshot({
-    status: { ...status(), running: false, state: "failed", error: "RTL-TCP: 127.0.0.1:1234 に接続できません" },
-    audio: [],
-  });
-  await app.poll();
-  assert.doesNotMatch($("error").textContent, /診断/);
-  assert.match($("about-lost").textContent, /ゲイン変更の 0\.4 秒後/);
+  assert.equal(asked, 0);
+  assert.equal(app.w.localStorage.getItem("jr-clrr.usb-diagnosis"), null);
 });
 test("Android shows no error while the session waits for a dongle that left USB, only once it gives up", async (t) => {
   const app = await setup(t, { platformInfo: { android: true, soapy: false } });
@@ -698,34 +660,17 @@ test("saving problems that do not stop the saving are not shown; one that stops 
   assert.equal($("recording-error").hidden, false);
   assert.equal($("recording-error").textContent, "保存先に書き込めません");
 });
-test("Android shows no background notice; resuming after the phone killed a run is a setting", async (t) => {
-  const killed = `${Date.UTC(2026, 10, 18, 0, 0)}\t${Date.UTC(2026, 10, 18, 0, 41)}`;
-  const bridge = () => ({ lastKill: () => killed, setReceiving() {}, requestUsb: () => "ok" });
-  // Not opted in: a killed run says nothing and does not start reception.
-  const app = await setup(t, { platformInfo: { android: true, soapy: false }, bridge: bridge() });
-  const { $ } = app;
-  assert.equal($("background-notice"), null);
-  assert.equal($("background-resume-group").hidden, false);
-  assert.equal($("background-resume").checked, false);
-  await app.click("start");
-  await tick();
-  assert.equal($("error").hidden, true);
-  assert.equal(app.calls.filter((c) => c.command === "start").length, 1);
-  // Opting in is remembered.
-  $("background-resume").click();
-  assert.equal(app.w.localStorage.getItem("jr-clrr-auto-resume"), "on");
-  // Opted in: reopening after a killed run starts reception by itself.
-  const resumed = await setup(t, {
+test("Android has no background notice and does not restart reception by itself", async (t) => {
+  const bridge = { lastKill: () => "1\t2", setReceiving() {}, requestUsb: () => "ok" };
+  const app = await setup(t, {
     platformInfo: { android: true, soapy: false },
-    bridge: bridge(),
+    bridge,
     storage: { "jr-clrr-auto-resume": "on" },
   });
   for (let i = 0; i < 5; i++) await tick();
-  assert.equal(resumed.$("background-resume").checked, true);
-  assert.equal(resumed.calls.filter((c) => c.command === "start").length, 1);
-  // Desktop has no such setting.
-  const desktop = await setup(t, { platformInfo: { android: false, soapy: true } });
-  assert.equal(desktop.$("background-resume-group").hidden, true);
+  assert.equal(app.$("background-notice"), null);
+  assert.equal(app.$("background-resume"), null);
+  assert.equal(app.calls.filter((c) => c.command === "start").length, 0);
 });
 test("the title bar shows the time and the screen's name", async (t) => {
   const app = await setup(t, { platformInfo: { android: true, soapy: false } });

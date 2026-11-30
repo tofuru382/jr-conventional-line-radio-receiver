@@ -63,7 +63,7 @@ While stopped, open the settings button at the top right → “プリセット�
    Select a frequency to see its sync state, EVM, constellation, and decoded data.
 5. “音声を聴く” (Listen) plays the selected channel. **“通話を自動選択” (Auto-select calls)** is on by default. Both checkboxes sit in the session bar at the top.
    When calls overlap, the one that started first wins; when it ends, the earliest call still active takes over.
-   **Selecting a frequency manually pins that channel**, and the monitor shows “手動選択で固定中” (Pinned manually). Turn auto-select back on to resume switching.
+   **Selecting a frequency manually pins that channel**, and the channel stays selected. Turn auto-select back on to resume switching.
    All other channels keep decoding and synthesizing voice; the speaker plays one channel at a time.
 6. Under “録音・データ保存” (Recording and data output) in settings, choose WAV, raw-frame JSONL, or data-message JSONL, and the output folder.
    “保存を開始” (Start saving) in the session bar saves every channel being received. Only WAV is on by default.
@@ -109,7 +109,7 @@ The decoder supports the verified `0x22 / C9` common-channel form: an 11-byte pr
 RTL-TCP accepts IPv4 or IPv6 addresses (scoped ones such as `fe80::1%wlan0` too) or host names such as `raspberrypi.local`. “接続テスト” (Test connection) checks the server and its tuner without starting reception. Requested rates are 225001–300000 or 900001–3200000 S/s.
 An empty gain field selects automatic gain: the app starts at the tuner's highest gain, steps it down while the 8-bit ADC clips, and raises it again gradually after a long stretch with headroom. rtl_tcp's own tuner AGC is not used, because it clips the wideband input and loses frame sync. A number sets manual gain. The ppm correction must be an integer.
 With “自動ゲインの方式” (automatic gain method) set to “雑音の量から最適化” (optimise by the noise floor), the gain is chosen from the noise (RTL-TCP with an R820T / R828D, and the built-in USB driver). When reception starts, the app spends about 15 seconds stepping through 11 gains and measures the noise floor in bins without JR channels. It then picks the lowest gain at which the tuner's noise stands 8 dB above the ADC's, avoiding gains where the floor rises faster than the gain (intermodulation from strong stations) or where samples clip. Afterwards clipping lowers the gain at once, and the choice is redone, only while no call is active, when the floor has moved for over 30 seconds and every 30 minutes. Each gain change is a write to a streaming dongle, so they stay this rare. The chosen gain and the reason are shown under the settings. “飽和しない最大（従来）” is the automatic gain described above.
-Gain, ppm correction, bias tee and the automatic gain method can be changed while receiving and take effect without a restart. Turn the bias tee (power for an antenna or LNA over the coax) on only for equipment built for it; with a dongle on a phone, the phone supplies that current as well.
+Gain, ppm correction, bias tee and the automatic gain method can be changed while receiving and take effect without a restart. Turn the bias tee (power for an antenna or LNA over the coax) on only for equipment built for it. The Android app has no bias tee setting and never powers it.
 RTL-TCP is an extra Rust TCP input alongside SoapySDR, not a replacement.
 The protocol does not report server-side IQ loss or rejected settings. “処理欠落” (Dropped blocks) counts drops in the app's own worker queues only;
 it does not prove the server delivered every sample. When fewer samples arrive than requested for a while, an estimated loss (“推定欠落”) is shown.
@@ -128,7 +128,6 @@ The desktop app saves changes automatically and restores them at the next launch
 
 Saved center frequencies and rates are not replaced by profile defaults at startup, and deliberately empty fields stay empty.
 Startup restores settings only; reception starts when you press start. If saving was on, it resumes once reception is ready.
-On Android, with “Android に止められた後にアプリを開いたら、自動で受信を再開する” (resume after Android stopped the app) checked in the receive settings, opening the app after Android stopped it while receiving starts reception again; nothing is shown about the stop.
 Closing the window waits for pending writes, including recent edits.
 
 Settings are stored as versioned JSON in `settings.json` in Tauri's app config directory. Source files and presets are never modified.

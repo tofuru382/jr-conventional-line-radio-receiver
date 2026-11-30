@@ -825,106 +825,12 @@ document.addEventListener("click", (event) => {
   if (panel) panel.open = true;
   target.focus({ preventScroll: true });
 });
-// The error line shows only what stopped and what to do; a lost dongle's
-// diagnosis goes to the version dialog and the connection log.
+// The error line shows only what stopped and what to do.
 function fail(error) {
-  usbDiagnosis(String(error?.message ?? error ?? ""));
   const text = friendlyError(error);
   if ($("error").textContent !== text) $("error").textContent = text;
   $("error").hidden = false;
 }
-// Android, built-in driver: when the dongle is lost, note what the driver and
-// the phone saw, so a report tells a cut USB link (power, contact) from a
-// dongle that stopped answering, and whether a gain change preceded it. The
-// last one is kept for the version dialog and the connection log.
-const usbDiagnosisKey = "jr-clrr.usb-diagnosis";
-let diagnosed = { raw: "", text: "" };
-function usbDiagnosis(raw) {
-  if (!platform.android || !raw.startsWith("USB: ")) return "";
-  if (diagnosed.raw === raw) return diagnosed.text;
-  const bracket = (pattern) => raw.match(pattern)?.[1];
-  let phone = "";
-  try {
-    phone = window.JrAndroid?.usbDiagnosis?.() ?? "";
-  } catch {
-    // The bridge only exists in the Android app.
-  }
-  const text = [
-    /5 秒間データが届きません/.test(raw)
-      ? "データが止まった"
-      : /通信が続けて失敗/.test(raw)
-        ? "USB の通信エラー"
-        : null,
-    bracket(/［(ゲイン変更の[^］]*)］/),
-    bracket(/［(再接続[^］]*)］/)?.slice(0, 120),
-    phone,
-  ]
-    .filter(Boolean)
-    .join(" · ");
-  diagnosed = { raw, text };
-  if (text) {
-    try {
-      localStorage.setItem(
-        usbDiagnosisKey,
-        `${new Date().toLocaleString("ja-JP", { hour12: false })}\n${text}`,
-      );
-    } catch {
-      // Storage may be unavailable; the diagnosis is then not kept.
-    }
-    showLastUsbDiagnosis();
-  }
-  return text;
-}
-function showLastUsbDiagnosis() {
-  let last = null;
-  try {
-    last = localStorage.getItem(usbDiagnosisKey);
-  } catch {
-    // Nothing to show.
-  }
-  if (!last) return;
-  $("about-lost").textContent = last;
-  $("about-lost").hidden = $("about-lost-title").hidden = false;
-}
-// The connection log (driver and Android notes, oldest first) for a report,
-// with the previous run's (the phone may have killed it in the background).
-function bridgeText(method) {
-  try {
-    return window.JrAndroid?.[method]?.() ?? "";
-  } catch {
-    return "";
-  }
-}
-function mergedNotes(driver, android) {
-  const notes = driver.map(([ms, text]) => [ms, text]);
-  for (const line of android.split("\n")) {
-    const tab = line.indexOf("\t");
-    if (tab > 0) notes.push([Number(line.slice(0, tab)), line.slice(tab + 1)]);
-  }
-  return notes.sort((a, b) => a[0] - b[0]);
-}
-async function connectionLogText() {
-  const notes = mergedNotes(await invoke("connection_log"), bridgeText("usbLog"));
-  let previous = [];
-  try {
-    previous = mergedNotes(await invoke("previous_connection_log"), bridgeText("usbLogPrevious"));
-  } catch {
-    // Older backends keep no previous log.
-  }
-  const time = (ms) => new Date(ms).toLocaleTimeString("ja-JP", { hour12: false });
-  const day = (ms) => new Date(ms).toLocaleString("ja-JP", { hour12: false });
-  return [
-    `${$("about-product").textContent.trim()} ${document.querySelector(".about-metadata dd").textContent}`,
-    $("about-lost").hidden ? null : `前回の切断: ${$("about-lost").textContent.replace("\n", " ")}`,
-    ...notes.map(([ms, text]) => `${time(ms)} ${text}`),
-    ...(previous.length
-      ? ["", `--- 前回の起動（${day(previous[0][0])}〜）---`, ...previous.map(([ms, text]) => `${time(ms)} ${text}`)]
-      : []),
-  ]
-    .filter((line) => line !== null)
-    .join("\n");
-}
-let resumeAfterKill = false;
 // Files written by path reach MediaStore (music and file apps) only when
 // indexed: ask Android to, once a recording is complete.
 function noteRecording(next) {
@@ -936,48 +842,6 @@ function noteRecording(next) {
   recordingStatus = next;
   if (finished && platform.android) window.JrAndroid?.scanRecordings?.(next.directory);
 }
-// Opt-in (a checkbox in the receive settings, Android only): reopening the
-// app after Android stopped it while receiving starts reception again with
-// the saved settings.
-const autoResumeKey = "jr-clrr-auto-resume";
-function autoResume() {
-  try {
-    return localStorage.getItem(autoResumeKey) === "on";
-  } catch {
-    return false;
-  }
-}
-$("background-resume").addEventListener("change", () => {
-  try {
-    localStorage.setItem(autoResumeKey, $("background-resume").checked ? "on" : "off");
-  } catch {
-    // Asked again next time.
-  }
-});
-$("about-copy-log").addEventListener("click", async () => {
-  const button = $("about-copy-log");
-  const log = $("about-log");
-  try {
-    log.value = await connectionLogText();
-  } catch (e) {
-    log.value = `接続の記録を読めませんでした。${e?.message ?? e}`;
-  }
-  // Shown as well, in case the clipboard is not available.
-  log.hidden = false;
-  let copied = false;
-  try {
-    await navigator.clipboard.writeText(log.value);
-    copied = true;
-  } catch {
-    log.select();
-    try {
-      copied = document.execCommand("copy");
-    } catch {
-      copied = false;
-    }
-  }
-  button.textContent = copied ? "コピーしました" : "上の記録を選択してコピーしてください";
-});
 function clearError() {
   $("error").hidden = true;
   $("field-error").hidden = true;
@@ -1147,8 +1011,6 @@ function lockSettings() {
   const wave = kind === "wave";
   const live = running && !busy && !wave;
   for (const control of $("settings").querySelectorAll("input, select, button")) {
-    // Not a reception setting: what to do after Android stops the app.
-    if (control.id === "background-resume") continue;
     const always =
       ((control.id === "rate" || control.id === "gain") && wave) ||
       ((control.id === "scan" || control.id === "browse" || control.id === "tcp-test") && !native);
@@ -2314,10 +2176,6 @@ function applySimpleLayout(name) {
   document.querySelector(".topbar .eyebrow").textContent =
     "JR 在来線デジタル列車無線受信";
   $("about-product").textContent = name;
-  if (platform.android) {
-    $("about-copy-log").hidden = false;
-    showLastUsbDiagnosis();
-  }
   if (platform.build) {
     const version = document.querySelector(".about-metadata dd");
     version.textContent = `${version.textContent}　ビルド ${platform.build.slice(0, 7)}`;
@@ -2937,9 +2795,6 @@ try {
     if (platform.android) {
       addTestSound();
       addRecordingsBrowser();
-      $("background-resume-group").hidden = false;
-      $("background-resume").checked = autoResume();
-      if (bridgeText("lastKill")) resumeAfterKill = autoResume();
     }
   }
   bundledCatalog = native
@@ -2975,10 +2830,6 @@ try {
     }
     await startAudioPush();
     poll();
-    if (resumeAfterKill && !running) {
-      resumeAfterKill = false;
-      $("start").click();
-    }
   } else {
     $("runtime-note").textContent =
       "ブラウザプレビュー　受信にはデスクトップアプリを起動してください";

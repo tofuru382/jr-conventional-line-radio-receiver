@@ -353,18 +353,6 @@ mod usb_jni {
         u8::from(receiver_core::usb::wants_device())
     }
 }
-/// Diagnosis: what the receiver noted about its input (start, USB dongle,
-/// errors), as (unix milliseconds, text), oldest first.
-#[tauri::command]
-fn connection_log() -> Vec<(u64, String)> {
-    receiver_core::diag::notes()
-}
-/// The connection log of the previous run of the app (it may have been
-/// killed by the phone), oldest first.
-#[tauri::command]
-fn previous_connection_log() -> Vec<(u64, String)> {
-    receiver_core::diag::previous()
-}
 /// Diagnosis: save the next `seconds` (10 by default) of raw IQ as a WAV in
 /// the recordings folder's IQ subfolder (the IQ WAV input replays it).
 /// Returns the file path; progress is in the snapshot's `iq_capture`.
@@ -510,10 +498,11 @@ pub fn run() {
         .setup(|app| {
             #[cfg(target_os = "macos")]
             icon::set_dock_icon()?;
-            // The connection log also goes to a file, so the log of a run the
-            // phone killed in the background can be copied after a restart.
+            // Left by versions that kept a connection log.
             if let Ok(dir) = tauri::Manager::path(app).app_data_dir() {
-                receiver_core::diag::persist_to(dir.join("connection.log"));
+                for name in ["connection.log", "connection.prev.log"] {
+                    let _ = std::fs::remove_file(dir.join(name));
+                }
             }
             Ok(())
         })
@@ -531,8 +520,6 @@ pub fn run() {
             capture_iq,
             list_iq_captures,
             delete_iq_capture,
-            connection_log,
-            previous_connection_log,
             list_recordings,
             read_recording,
             delete_recording,

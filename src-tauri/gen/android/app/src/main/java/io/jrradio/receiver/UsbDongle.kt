@@ -98,54 +98,10 @@ object UsbDongle {
   private var deniedAt = 0L
   private var waitNoted = 0L
 
-  /** Android-side notes for the app's connection log (ui/app.js merges them). */
-  private val notes = ArrayDeque<String>()
-
-  // The notes also go to a file, so those of a run the phone killed in the
-  // background can be read after the next start (previous run: .prev.log).
-  @Volatile private var logFile: java.io.File? = null
-
-  /** Starts this run's log file; called once per process. */
-  fun persist(context: Context) {
-    if (logFile != null) return
-    val file = java.io.File(context.filesDir, "android-connection.log")
-    if (file.exists()) file.renameTo(java.io.File(context.filesDir, "android-connection.prev.log"))
-    logFile = file
-  }
-
-  /** The previous run's notes, one "<unix ms>\t<text>" per line. */
-  fun previousNotes(context: Context): String =
-    try {
-      java.io.File(context.filesDir, "android-connection.prev.log").readText()
-    } catch (e: Exception) {
-      ""
-    }
-
-  // File writes happen here, in order, off the caller's thread: notes come
-  // from the main thread (USB watch, notification) every second, and the
-  // occasional trim rewrites the whole file.
-  private val logWriter = java.util.concurrent.Executors.newSingleThreadExecutor()
-
+  /** Notes about USB and the app's state, for `adb logcat -s UsbDongle`. */
   fun note(text: String) {
     Log.i(TAG, text)
-    val line = "${System.currentTimeMillis()}\t${text.replace('\n', ' ')}"
-    synchronized(notes) {
-      if (notes.size == 200) notes.removeFirst()
-      notes.addLast(line)
-    }
-    val file = logFile ?: return
-    logWriter.execute {
-      try {
-        if (file.length() > 256 * 1024) file.writeText(file.readLines().takeLast(500).joinToString("\n", postfix = "\n"))
-        file.appendText(line + "\n")
-      } catch (e: Exception) {
-        Log.w(TAG, "connection log not written", e)
-      }
-    }
   }
-
-  /** When Android last reported a USB device detached (elapsedRealtime), or 0. */
-  @Volatile private var detachedAt = 0L
 
   // A dongle whose plug is losing contact comes and goes within a second,
   // so one that just appeared is opened once it has stayed attached for
@@ -220,30 +176,6 @@ object UsbDongle {
       }
     )
 
-  /**
-   * What the phone saw, for the diagnosis shown with a lost-dongle error:
-   * whether Android itself reported the USB device detached (power or
-   * contact; nothing an app can undo) or the dongle is still attached (it
-   * stopped answering), whether the port is still a USB host, and the
-   * battery state.
-   */
-  fun diagnosis(context: Context): String {
-    val attached = manager(context).deviceList.values
-    val now =
-      when {
-        attached.any { isDongle(it) } -> "今はドングルあり"
-        attached.isEmpty() -> "今は USB 機器なし"
-        else -> "今はドングルなし（ほかの USB 機器 ${attached.size} 台）"
-      }
-    val detached =
-      if (detachedAt == 0L) "スマホは USB の切断を検出していない"
-      else "スマホが USB の切断を検出（${(SystemClock.elapsedRealtime() - detachedAt) / 1000} 秒前）"
-    return "$detached · $now · ${port(context)} · ${battery(context)}"
-  }
-
-  /** One note per line: "<unix ms>\t<text>". */
-  fun notes(): String = synchronized(notes) { notes.joinToString("\n") }
-
   private fun describe(device: UsbDevice): String {
     val names =
       try {
@@ -274,7 +206,6 @@ object UsbDongle {
           val detached = intent.action == UsbManager.ACTION_USB_DEVICE_DETACHED
           val now = SystemClock.elapsedRealtime()
           if (detached) {
-            detachedAt = now
             release("ドングルが外れた", device?.deviceName)
           } else if (device == null || isDongle(device)) {
             attachedAt = now
@@ -371,8 +302,6 @@ object UsbDongle {
     }
     if (usb.hasPermission(device)) {
       val result = if (open(context, device)) "ok" else "busy"
-      // An earlier detach is history once the dongle is open again.
-      if (result == "ok") detachedAt = 0L
       note("Android: ドングルを開きました（${describe(device)}）→ $result")
       return result
     }

@@ -38,10 +38,9 @@ class MainActivity : TauriActivity() {
       navigationBarStyle = SystemBarStyle.dark(background),
     )
     super.onCreate(savedInstanceState)
-    UsbDongle.persist(this)
-    // Read before reception can start again in this process.
-    lastKill = ReceiverService.lastKill(this)
-    if (lastKill.isNotEmpty()) UsbDongle.note("Android: 前回の受信は途中でアプリごと止められていました")
+    // Left by versions that kept a connection log and noted killed runs.
+    for (name in listOf("android-connection.log", "android-connection.prev.log")) java.io.File(filesDir, name).delete()
+    getSharedPreferences("background", MODE_PRIVATE).edit().clear().apply()
     UsbDongle.watch(this)
     window.decorView.setBackgroundColor(background)
     // Android 15+ always draws apps edge to edge. Keep the WebView clear of the
@@ -73,8 +72,6 @@ class MainActivity : TauriActivity() {
       UsbDongle.request(this)
     }
   }
-
-  private var lastKill = ""
 
   override fun onStart() {
     super.onStart()
@@ -155,18 +152,6 @@ class MainActivity : TauriActivity() {
 
     /** Whether the phone sees the dongle on USB right now. */
     @JavascriptInterface fun usbAttached(): Boolean = UsbDongle.find(this@MainActivity) != null
-
-    /** What the phone saw of the dongle, for a lost-dongle error's diagnosis. */
-    @JavascriptInterface fun usbDiagnosis(): String = UsbDongle.diagnosis(this@MainActivity)
-
-    /** Android-side connection notes, one "<unix ms>\t<text>" per line. */
-    @JavascriptInterface fun usbLog(): String = UsbDongle.notes()
-
-    /** The previous run's Android notes (it may have been killed). */
-    @JavascriptInterface fun usbLogPrevious(): String = UsbDongle.previousNotes(this@MainActivity)
-
-    /** "<start ms>\t<last sign of life ms>" when the previous run was killed while receiving. */
-    @JavascriptInterface fun lastKill(): String = this@MainActivity.lastKill
   }
 
   private fun requestNotificationPermission() {

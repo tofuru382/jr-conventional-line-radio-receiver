@@ -1107,19 +1107,7 @@ body:has(#about-dialog[open]) {
   gap: 8px;
   justify-content: end;
 }
-.about-lost {
-  white-space: pre-line;
-  overflow-wrap: anywhere;
-}
-.about-log {
-  width: 100%;
-  margin-block-end: 12px;
-  font-family: ui-monospace, monospace;
-  font-size: 0.6875rem;
-}
 .error {
-  /* A lost-dongle error carries its diagnosis on a second line. */
-  white-space: pre-line;
   overflow-wrap: anywhere;
   margin-block-start: 20px;
   padding: 16px 20px;
@@ -2800,8 +2788,7 @@ th,
 #route-frequencies bdi {
   font-weight: 400;
 }
-.frequency-unit,
-.about-log {
+.frequency-unit {
   font-family: inherit;
 }
 .mode-switch button[aria-pressed="true"] {

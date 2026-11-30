@@ -284,9 +284,6 @@
           <label id="bias-group" class="check-field" for="bias-tee"
             ><input id="bias-tee" type="checkbox" />Bias-T（アンテナ・LNA に給電）</label
           >
-          <label id="background-resume-group" class="check-field" for="background-resume" hidden
-            ><input id="background-resume" type="checkbox" />Android に止められた後にアプリを開いたら、自動で受信を再開する</label
-          >
           <p id="live-tuning-hint" class="field-hint" hidden>
             受信中もゲイン・周波数補正・Bias-T は変更でき、すぐに反映されます。
           </p>
@@ -711,17 +708,7 @@
         <dd id="about-driver" class="about-driver" hidden></dd>
         <dt>フォント</dt>
         <dd id="about-font">DotGothic16（Fontworks、SIL OFL 1.1）を同梱</dd>
-        <dt id="about-lost-title" hidden>前回の切断</dt>
-        <dd id="about-lost" class="about-lost" hidden></dd>
       </dl>
-      <textarea
-        id="about-log"
-        class="about-log"
-        aria-label="接続の記録"
-        rows="6"
-        readonly
-        hidden
-      ></textarea>
       <div id="iq-capture-group" class="iq-capture" hidden>
         <div class="iq-capture-bar">
           <span class="iq-capture-title">IQ 録音（診断用）</span>
@@ -738,7 +725,6 @@
         <div id="iq-files" class="iq-files"></div>
       </div>
       <div class="about-actions">
-        <button id="about-copy-log" type="button" hidden>接続の記録をコピー</button>
         <button id="about-close" type="button" autofocus>閉じる</button>
       </div>
     </dialog>
