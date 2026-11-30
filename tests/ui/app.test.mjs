@@ -2671,6 +2671,30 @@ test("gain and ppm changes while receiving are sent without restarting", async (
   assert.equal(ui.calls.filter((c) => c.command === "start").length, 1);
 });
 
+test("Android has no bias tee: hidden, a saved one is not restored, and none is sent", async (t) => {
+  const preferences = {
+    value: {
+      version: 1,
+      preset_file: null,
+      input: { kind: "usb", profile: "east", center: "352.603125", rate: "240000", gain: "", host: "", port: "", ppm: "0", args: "", rx_channel: "0", antenna: "", path: "", bias_tee: true },
+      output: { enabled: false, directory: null, audio: true, raw_frames: false, data_messages: false },
+    },
+  };
+  const ui = await setup(t, { platformInfo: { android: true, soapy: false }, preferences, bridge: { setReceiving() {}, requestUsb: () => "ok" } });
+  assert.equal(ui.$("bias-group").hidden, true);
+  assert.equal(ui.$("bias-tee").checked, false);
+  await ui.click("start");
+  await ui.poll();
+  const started = ui.calls.filter((c) => c.command === "start").at(-1).args;
+  assert.equal(JSON.stringify(started).includes('"bias_tee":true'), false, JSON.stringify(started));
+  ui.$("bias-tee").checked = true;
+  await ui.change("gain", "30.5");
+  const tuning = ui.calls.filter((c) => c.command === "set_tuning").at(-1).args.control;
+  assert.equal(tuning.bias_tee, false);
+  // The desktop keeps it.
+  const desktop = await setup(t);
+  assert.equal(desktop.$("bias-group").hidden, false);
+});
 test("the automatic gain method is offered for RTL-TCP and USB, sent live and saved, and shows what the optimizer does", async (t) => {
   const ui = await setup(t);
   const { $ } = ui;

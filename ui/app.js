@@ -866,7 +866,7 @@ function capturePreferences() {
       ...Object.fromEntries(
         Object.entries(preferenceFields).map(([key, id]) => [key, $(id).value]),
       ),
-      bias_tee: $("bias-tee").checked,
+      bias_tee: biasTee(),
       wave_fast: $("wave-fast").checked,
     },
     output: {
@@ -921,7 +921,7 @@ async function restorePreferences(initial = false) {
   if (saved) {
     for (const [key, id] of Object.entries(preferenceFields))
       if (key !== "profile") $(id).value = saved.input[key] ?? "";
-    $("bias-tee").checked = saved.input.bias_tee === true;
+    $("bias-tee").checked = !platform.android && saved.input.bias_tee === true;
     $("wave-fast").checked = saved.input.wave_fast === true;
     if (!$("gain-auto").value) $("gain-auto").value = "clip";
     const args = $("args").value;
@@ -1001,6 +1001,10 @@ $("preferences-retry").addEventListener("click", async () => {
     }
   } else await flushPreferences();
 });
+// The Android app has no bias tee switch and never powers one.
+function biasTee() {
+  return !platform.android && $("bias-tee").checked;
+}
 // Settings that apply while receiving: sent at once (see set_tuning).
 const liveTuning = new Set(["gain", "ppm", "bias-tee", "gain-auto"]);
 // The settings form is locked while receiving or busy, except for the
@@ -2056,7 +2060,7 @@ function updateSource() {
   $("device-group").hidden = wave || tcp || usb;
   $("tcp-group").hidden = !tcp;
   $("ppm-group").hidden = wave;
-  $("bias-group").hidden = wave;
+  $("bias-group").hidden = wave || platform.android;
   $("gain-auto-group").hidden = !(tcp || usb);
   $("soapy-options").hidden = wave || tcp || usb;
   $("file-group").hidden = !wave;
@@ -2326,7 +2330,7 @@ async function startReception() {
       ].map((id) => [id, $(id).value]),
     );
     values.kind = $("input-kind").value;
-    values.bias_tee = $("bias-tee").checked;
+    values.bias_tee = biasTee();
     values.wave_fast = $("wave-fast").checked;
     const activeChannels = channels.filter((c) => enabled.has(c.id));
     const input = makeInput(values, activeChannels);
@@ -2532,7 +2536,7 @@ async function sendTuning() {
       {
         gain: $("gain").value,
         ppm: $("ppm").value,
-        bias_tee: $("bias-tee").checked,
+        bias_tee: biasTee(),
         gain_auto: $("gain-auto").value,
       },
       $("input-kind").value,

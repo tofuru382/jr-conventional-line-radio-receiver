@@ -71,8 +71,23 @@ async fn preset_catalog(
     .await
     .map_err(|e| e.to_string())?
 }
+/// The Android app never powers a bias tee: a phone would supply that
+/// current too, and its settings have no such switch.
+#[cfg(target_os = "android")]
+fn without_bias_tee(input: &mut receiver_core::session::Input) {
+    use receiver_core::session::Input;
+    match input {
+        Input::Sdr { radio } => radio.bias_tee = false,
+        Input::RtlTcp { radio } => radio.bias_tee = false,
+        Input::Usb { radio } => radio.bias_tee = false,
+        Input::Wave { .. } => {}
+    }
+}
 #[tauri::command]
-async fn start(config: Config, state: tauri::State<'_, Receiver>) -> Result<(), String> {
+#[cfg_attr(not(target_os = "android"), allow(unused_mut))]
+async fn start(mut config: Config, state: tauri::State<'_, Receiver>) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    without_bias_tee(&mut config.input);
     let receiver = state.0.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let previous = {
@@ -229,10 +244,15 @@ async fn set_monitor_push(
 /// Gain, frequency correction or bias tee while receiving (see
 /// `receiver_core::source::Control`; absent fields stay as they are).
 #[tauri::command]
+#[cfg_attr(not(target_os = "android"), allow(unused_mut))]
 async fn set_tuning(
-    control: receiver_core::source::Control,
+    mut control: receiver_core::source::Control,
     state: tauri::State<'_, Receiver>,
 ) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        control.bias_tee = None;
+    }
     state
         .current()
         .ok_or("受信中に変更してください。")?
