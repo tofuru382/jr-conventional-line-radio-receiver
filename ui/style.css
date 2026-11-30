@@ -17,8 +17,9 @@
   --signal-green: #7dff9a;
   --signal-yellow: #ffe100;
   --signal-red: #ffcccc;
-  /* Errors: a plain red, 6.8:1 on the black display. */
-  --error-red: #ff5a5a;
+  /* Errors: a muted red frame, the text in pale red (13:1 on black). */
+  --error-red: #c46a6a;
+  --error-text: #ffd6d6;
   --bg: var(--screen);
   --surface: var(--display);
   --inset: var(--display);
@@ -2989,10 +2990,10 @@ select {
 :is(.error, .field-error):not([hidden]):not(:empty) {
   box-sizing: border-box;
   padding: var(--pad);
-  border: 2px solid var(--error-red);
+  border: 1px solid var(--error-red);
   border-radius: 0;
   background: var(--display);
-  color: var(--error-red);
+  color: var(--error-text);
   line-height: 1.6;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
