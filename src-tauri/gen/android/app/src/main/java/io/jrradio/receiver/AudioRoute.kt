@@ -38,10 +38,7 @@ object AudioRoute {
   private val becomingNoisy =
     object : BroadcastReceiver() {
       override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
-          noisy += 1
-          UsbDongle.note("Android: イヤホンなどの音声出力が外れました（消音します）")
-        }
+        if (intent.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) noisy += 1
       }
     }
 
@@ -56,7 +53,6 @@ object AudioRoute {
           AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> "held"
           else -> focus
         }
-      UsbDongle.note("Android: 音声フォーカス $focus")
     }
 
   /** Starts watching for unplugged outputs (while the service runs). */
@@ -124,7 +120,6 @@ object AudioRoute {
     focus =
       if (audio.requestAudioFocus(held) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) "held"
       else "transient"
-    UsbDongle.note("Android: 録音の再生が終わったので音声フォーカスを取り直しました（$focus）")
   }
 
   private fun mediaSession(context: Context): MediaSession =

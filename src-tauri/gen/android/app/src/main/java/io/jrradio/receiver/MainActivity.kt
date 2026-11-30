@@ -73,16 +73,6 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  override fun onStart() {
-    super.onStart()
-    UsbDongle.note("Android: アプリを表示しました")
-  }
-
-  override fun onStop() {
-    UsbDongle.note("Android: アプリがバックグラウンドになりました")
-    super.onStop()
-  }
-
   @SuppressLint("JavascriptInterface")
   override fun onWebViewCreate(webView: WebView) {
     // Only the app's own bundled page is ever loaded in this WebView.

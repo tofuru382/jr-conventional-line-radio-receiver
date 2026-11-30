@@ -8,7 +8,6 @@ import android.content.IntentFilter
 import android.hardware.usb.UsbDevice
 import android.hardware.usb.UsbDeviceConnection
 import android.hardware.usb.UsbManager
-import android.os.BatteryManager
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
@@ -96,28 +95,19 @@ object UsbDongle {
   private var askedAt = 0L
   private var askedFor = -1
   private var deniedAt = 0L
-  private var waitNoted = 0L
-
-  /** Notes about USB and the app's state, for `adb logcat -s UsbDongle`. */
-  fun note(text: String) {
-    Log.i(TAG, text)
-  }
 
   // A dongle whose plug is losing contact comes and goes within a second,
   // so one that just appeared is opened once it has stayed attached for
   // 1 s. This used to be 2.5 s, doubled for every further detach in the
   // last minute up to 10 s, for fear that opening a bouncing dongle made
   // the phone turn its USB port off. A vivo X200 Pro kept the port on (a
-  // USB host throughout, see ACTION_USB_STATE) while its dongle came and
+  // USB host throughout) while its dongle came and
   // went, staying 1-8 s at a time: never the 10 s asked for, so the app
   // never opened it and gave up after 30 s, where a PC used it at once. A
   // longer wait did not make it last longer once open either (1 s after
   // 10 s of waiting, 8 s after 3 s).
   private const val SETTLE_MS = 1000L
   @Volatile private var attachedAt = 0L
-  private var settlingNoted = 0L
-  private var lastMissing: String? = null
-  private var lastMissingNoted = 0L
 
   /** Milliseconds left before a dongle that just appeared may be opened. */
   private fun settling(): Long {
@@ -134,59 +124,7 @@ object UsbDongle {
     return if (wait in 1..999) wait + 20 else 1000L
   }
 
-  /** "電池 38.5℃ 62%": heat or a low battery can make a phone cut USB power. */
-  private fun battery(context: Context): String {
-    val status =
-      context.applicationContext.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
-        ?: return "電池 不明"
-    val temperature = status.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, Int.MIN_VALUE)
-    val level = status.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-    val scale = status.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
-    val degrees = if (temperature == Int.MIN_VALUE) "?" else "%.1f".format(java.util.Locale.ROOT, temperature / 10.0)
-    val percent = if (level < 0 || scale <= 0) "?" else (level * 100 / scale).toString()
-    return "電池 ${degrees}℃ ${percent}%"
-  }
-
-  // Android's own view of the USB port, a sticky broadcast any app may read:
-  // "host_connected" while the phone runs the port as a USB host (OTG on: it
-  // powers the bus and looks for devices), "connected" while it is plugged
-  // into a PC as a device. A dongle missing while the port is not a host
-  // means the phone turned OTG off or no longer sees the OTG cable; missing
-  // while it is one, the phone is looking but the dongle does not answer
-  // (contact, power, or the dongle). Added for a vivo X200 Pro that found
-  // no dongle after a drop, through app restarts and replugging.
-  private const val ACTION_USB_STATE = "android.hardware.usb.action.USB_STATE"
-  @Volatile private var lastPort: String? = null
-
-  private fun portState(state: Intent?): String =
-    when {
-      state == null -> "スマホの USB 状態 不明"
-      state.getBooleanExtra("host_connected", false) -> "スマホの USB: ホスト（OTG 動作中）"
-      state.getBooleanExtra("connected", false) -> "スマホの USB: ホストではない（PC などにつながっている）"
-      else -> "スマホの USB: ホストではない（OTG が止まっているか、ケーブルを認識していない）"
-    }
-
-  /** The port as Android reports it now (see [ACTION_USB_STATE]). */
-  private fun port(context: Context): String =
-    portState(
-      try {
-        context.applicationContext.registerReceiver(null, IntentFilter(ACTION_USB_STATE))
-      } catch (e: Exception) {
-        null
-      }
-    )
-
-  private fun describe(device: UsbDevice): String {
-    val names =
-      try {
-        listOfNotNull(device.manufacturerName, device.productName).joinToString(" ")
-      } catch (e: SecurityException) {
-        ""
-      }
-    return "%04x:%04x%s".format(device.vendorId, device.productId, if (names.isEmpty()) "" else " $names")
-  }
-
-  /** Notes every dongle attach and detach, to tell a dropped USB link from a driver error. */
+  /** Follows dongle attaches (see [SETTLE_MS]) and detaches (see [release]). */
   fun watch(context: Context) {
     synchronized(this) {
       if (watching) return
@@ -206,36 +144,14 @@ object UsbDongle {
           val detached = intent.action == UsbManager.ACTION_USB_DEVICE_DETACHED
           val now = SystemClock.elapsedRealtime()
           if (detached) {
-            release("ドングルが外れた", device?.deviceName)
+            release(device?.deviceName)
           } else if (device == null || isDongle(device)) {
             attachedAt = now
           }
-          val what = if (detached) "外れました" else "つながりました"
-          note("Android: USB 機器が$what（${device?.let { describe(it) } ?: "不明"}）· ${battery(context)}")
         }
       },
       filter,
       // Both are protected system broadcasts.
-      ContextCompat.RECEIVER_EXPORTED,
-    )
-    note("Android: 端末 ${Build.MANUFACTURER} ${Build.MODEL}（Android ${Build.VERSION.RELEASE}）")
-    val attached = manager(context).deviceList.values
-    note("Android: アプリ起動時の USB 機器 ${attached.size} 台 ${attached.joinToString { describe(it) }}")
-    // Sticky: also delivered at once with the state at start. Noted when the
-    // host role changes, e.g. when the phone turns OTG off minutes after a
-    // drop.
-    ContextCompat.registerReceiver(
-      context.applicationContext,
-      object : BroadcastReceiver() {
-        override fun onReceive(context: Context, intent: Intent) {
-          val state = portState(intent)
-          if (state == lastPort) return
-          lastPort = state
-          note("Android: $state")
-        }
-      },
-      IntentFilter(ACTION_USB_STATE),
-      // A protected system broadcast.
       ContextCompat.RECEIVER_EXPORTED,
     )
   }
@@ -277,34 +193,11 @@ object UsbDongle {
     val device = attached.firstOrNull { isDongle(it) }
     if (device == null) {
       // Also when the detach broadcast was missed.
-      release("ドングルが見当たらない")
-      val result = if (attached.isEmpty()) "none" else "other:${attached.size}"
-      val portNow = port(context)
-      // Asked every second while a session waits: note changes, and every 10 s.
-      val now = SystemClock.elapsedRealtime()
-      val seen = "$result $portNow"
-      if (seen != lastMissing || now - lastMissingNoted >= 10000) {
-        lastMissing = seen
-        lastMissingNoted = now
-        note("Android: ドングルを探しました: USB 機器 ${attached.size} 台 ${attached.joinToString { describe(it) }} → $result · $portNow")
-      }
-      return result
+      release()
+      return if (attached.isEmpty()) "none" else "other:${attached.size}"
     }
-    lastMissing = null
-    val wait = settling()
-    if (wait > 0) {
-      val now = SystemClock.elapsedRealtime()
-      if (now - settlingNoted > 1500) {
-        settlingNoted = now
-        note("Android: ドングルがつながったばかりなので、安定するまで待ちます（あと ${(wait + 999) / 1000} 秒）")
-      }
-      return "settling"
-    }
-    if (usb.hasPermission(device)) {
-      val result = if (open(context, device)) "ok" else "busy"
-      note("Android: ドングルを開きました（${describe(device)}）→ $result")
-      return result
-    }
+    if (settling() > 0) return "settling"
+    if (usb.hasPermission(device)) return if (open(context, device)) "ok" else "busy"
     val now = SystemClock.elapsedRealtime()
     if (user) deniedAt = 0L
     val unanswered =
@@ -312,10 +205,6 @@ object UsbDongle {
         (askedFor != device.deviceId || now - askedAt >= (if (user) ASK_AGAIN_USER_MS else ASK_AGAIN_MS))
     if (!asking && deniedAt != 0L && now - deniedAt < DENIED_PAUSE_MS) return "asking"
     if (!asking || unanswered) {
-      note(
-        if (unanswered) "Android: USB の使用許可の確認に答えがないので、もう一度確認します（${describe(device)}）"
-        else "Android: USB の使用許可を求めます（${describe(device)}）"
-      )
       asking = true
       askedAt = now
       askedFor = device.deviceId
@@ -324,10 +213,6 @@ object UsbDongle {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
       val intent = Intent(ACTION_PERMISSION).setPackage(context.packageName)
       usb.requestPermission(device, PendingIntent.getBroadcast(context, 0, intent, flags))
-    } else if (now - waitNoted >= 10000) {
-      // Asked every second while a session waits: a note every 10 s.
-      waitNoted = now
-      note("Android: USB の使用許可の答えを待っています（${(now - askedAt) / 1000} 秒）")
     }
     return "asking"
   }
@@ -335,11 +220,7 @@ object UsbDongle {
   @Synchronized
   private fun open(context: Context, device: UsbDevice): Boolean {
     val opened =
-      manager(context).openDevice(device)
-        ?: run {
-          note("Android: openDevice に失敗しました（${device.deviceName}）")
-          return false
-        }
+      manager(context).openDevice(device) ?: return false
     connection?.close()
     connection = opened
     connectedTo = device.deviceName
@@ -347,7 +228,6 @@ object UsbDongle {
       try {
         val manufacturer = device.manufacturerName
         val product = device.productName
-        Log.i(TAG, "dongle: $manufacturer / $product")
         when {
           manufacturer == null && product == null -> 0
           manufacturer == "RTLSDRBlog" && product == "Blog V4" -> 1
@@ -368,7 +248,6 @@ object UsbDongle {
   /** Reception stopped: release the device for other apps. */
   @Synchronized
   fun close() {
-    if (connection != null) note("Android: 受信を止めたのでドングルを放します")
     connection?.close()
     connection = null
     connectedTo = null
@@ -383,14 +262,13 @@ object UsbDongle {
    * restart). The driver closed its own duplicate when the link failed.
    */
   @Synchronized
-  private fun release(why: String, departed: String? = null) {
+  private fun release(departed: String? = null) {
     // Another USB device leaving leaves the dongle's connection alone.
     if (departed != null && departed != connectedTo) return
     val open = connection ?: return
     open.close()
     connection = null
     connectedTo = null
-    note("Android: ${why}ので、外れたドングルへの接続を閉じました")
   }
 
   private fun registerPermissionReceiver(context: Context) {
@@ -405,7 +283,6 @@ object UsbDongle {
             asking = false
             deniedAt = if (granted) 0L else SystemClock.elapsedRealtime()
           }
-          note("Android: USB の使用許可: ${if (granted) "許可" else "拒否"}")
           val device = find(context)
           // Only for a session that waits: a descriptor handed over after
           // reception stopped would be stale by the next start.

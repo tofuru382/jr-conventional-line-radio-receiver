@@ -86,7 +86,6 @@ class ReceiverService : Service() {
             ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
         )
       } catch (e: RuntimeException) {
-        UsbDongle.note("Android: サービス種別の追加を拒否されました（${e.javaClass.simpleName}）")
         ServiceCompat.startForeground(
           this,
           NOTIFICATION_ID,
@@ -126,7 +125,6 @@ class ReceiverService : Service() {
     val listener =
       PowerManager.OnThermalStatusChangedListener { status ->
         val hot = status >= PowerManager.THERMAL_STATUS_SEVERE
-        UsbDongle.note("Android: 端末の温度状態 $status${if (hot) "（処理を軽くします）" else ""}")
         try {
           NativeBand.setPowerSaving(hot)
         } catch (e: UnsatisfiedLinkError) {
