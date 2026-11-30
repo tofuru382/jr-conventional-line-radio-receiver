@@ -2186,6 +2186,40 @@ function adoptMacDefaults() {
 // What the phone saw when the built-in driver asked for the dongle. A dongle
 // that is not there yet (or bounced off USB just then) is waited for: the
 // session takes it once it is plugged in.
+// Android, built-in driver: while the session waits for the dongle (at the
+// start, or after it left USB), say so at once; the session takes it as soon
+// as it is plugged in, and the message goes then.
+const usbMissing = {
+  starting: "ドングルが見つかりません。挿すと受信を始めます。",
+  lost: "ドングルが外れました。挿し直すと受信を再開します。",
+};
+const usbWait = { checked: 0, absent: false, shown: "" };
+function renderUsbWait(s) {
+  const usb = platform.android && $("input-kind").value === "usb" && s.running;
+  const starting = usb && s.state === "starting";
+  const waiting = usb && (s.reconnecting || starting);
+  if (waiting && Date.now() - usbWait.checked >= 1000) {
+    usbWait.checked = Date.now();
+    try {
+      usbWait.absent = window.JrAndroid?.usbAttached?.() === false;
+    } catch {
+      usbWait.absent = false;
+    }
+  }
+  if (!waiting || !usbWait.absent) {
+    usbWait.absent = false;
+    usbWait.checked = 0;
+    // Not an error that replaced the message meanwhile.
+    if (usbWait.shown && $("error").textContent === usbWait.shown) $("error").hidden = true;
+    usbWait.shown = "";
+    return;
+  }
+  const message = starting ? usbMissing.starting : usbMissing.lost;
+  if (usbWait.shown !== message && (!usbWait.shown || $("error").textContent === usbWait.shown || $("error").hidden)) {
+    usbWait.shown = message;
+    fail(message);
+  }
+}
 function usbProblem(answer) {
   if (answer === "busy")
     return "ドングルを開けません。Rtl-sdr driver を閉じるか、挿し直してください。";
@@ -2678,6 +2712,7 @@ async function poll() {
           $("state").textContent = stateLabel;
         $("state").classList.toggle("active", s.running);
         if (s.error) fail(s.error);
+        else renderUsbWait(s);
         $("capture-info").textContent = s.sample_rate
           ? `${$("input-kind").value === "rtl_tcp" ? "要求中心" : "実効中心"} ${(s.center_hz / 1e6).toFixed(6)} MHz　${s.sample_rate.toLocaleString()} S/s　${$("input-kind").value === "rtl_tcp" ? "サーバー側欠落：通知なし" : "ソース欠落 " + s.source_overflows}${s.reconnects ? `　自動再接続 ${s.reconnects} 回` : ""}${measuredRate(s)}${s.source_info ? `　${s.source_info}` : ""}${frequencyCorrection(s)}${inputLevel(s)}`
           : s.running

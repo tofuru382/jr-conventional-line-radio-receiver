@@ -557,10 +557,10 @@ test("Android starts without the dongle and waits for it to be plugged in", asyn
   await app.click("start");
   // Not found (or bounced off USB just then): the session starts and waits.
   assert.equal(app.calls.some((c) => c.command === "start"), true);
-  // Waiting is no error: the status bar says it is getting ready.
+  // While it waits, it says at once that the dongle is missing.
   app.setSnapshot({ status: { ...status(), state: "starting" }, audio: [] });
   await app.poll();
-  assert.equal($("error").hidden, true);
+  assert.equal($("error").textContent, "ドングルが見つかりません。挿すと受信を始めます。");
   assert.equal($("state").textContent, "準備中");
   // Plugged in: reception starts.
   attached = true;
@@ -617,27 +617,39 @@ test("a lost dongle's error is one plain line, and the version dialog keeps no l
   assert.equal(asked, 0);
   assert.equal(app.w.localStorage.getItem("jr-clrr.usb-diagnosis"), null);
 });
-test("Android shows no error while the session waits for a dongle that left USB, only once it gives up", async (t) => {
+test("Android says at once that the dongle is missing, and the message goes when it is back", async (t) => {
   const app = await setup(t, { platformInfo: { android: true, soapy: false } });
   const { $ } = app;
-  app.w.JrAndroid = { setReceiving() {}, requestUsb: () => "ok", usbAttached: () => false };
+  let attached = false;
+  app.w.JrAndroid = { setReceiving() {}, requestUsb: () => "none", usbAttached: () => attached };
   await app.change("input-kind", "usb");
   await app.click("start");
   let now = 1_000_000;
   t.mock.method(app.w.Date, "now", () => now);
-  app.setSnapshot({ status: { ...status(), reconnecting: true }, audio: [] });
-  for (let i = 0; i < 4; i++) {
-    now += 6000;
-    await app.poll();
-  }
+  // Waiting at the start.
+  app.setSnapshot({ status: { ...status(), state: "starting" }, audio: [] });
+  await app.poll();
+  assert.equal($("error").hidden, false);
+  assert.equal($("error").textContent, "ドングルが見つかりません。挿すと受信を始めます。");
+  attached = true;
+  now += 1000;
+  app.setSnapshot({ status: status(), audio: [] });
+  await app.poll();
   assert.equal($("error").hidden, true);
+  // Lost while receiving: shown on the first poll, not after a delay.
+  attached = false;
+  now += 5000;
+  app.setSnapshot({ status: { ...status(), reconnecting: true }, audio: [] });
+  await app.poll();
+  assert.equal($("error").textContent, "ドングルが外れました。挿し直すと受信を再開します。");
   assert.equal($("state").textContent, "再接続中");
-  // A poll that fails (e.g. while in the background) shows nothing either.
+  // A poll that fails (e.g. while in the background) changes nothing.
   app.setSnapshot(() => {
     throw new Error("IPC timeout");
   });
   await app.poll();
-  assert.equal($("error").hidden, true);
+  assert.equal($("error").textContent, "ドングルが外れました。挿し直すと受信を再開します。");
+  // Giving up replaces it with the error that stopped reception.
   app.setSnapshot({
     status: { ...status(), running: false, state: "failed", error: "USB: 受信を開始できません" },
     audio: [],
