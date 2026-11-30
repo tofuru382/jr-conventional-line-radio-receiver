@@ -26,8 +26,9 @@ const QUIET_SECONDS: f64 = 3.0;
 const WAKE_SCORE: f32 = 0.6;
 /// Filtered samples (19.2 kS/s) a quiet channel keeps and demodulates first
 /// on waking, so a transmission is decoded from its start even when its
-/// markers took a few blocks to show.
-const PREROLL_SAMPLES: usize = 19_200 / 2;
+/// markers took a while to show: 1 s, the longest a weak but decodable
+/// channel of a field capture went without them in all but its worst fades.
+const PREROLL_SAMPLES: usize = 19_200;
 /// A quiet channel still runs its detectors for [`QUIET_SECONDS`] this often,
 /// in case a signal they could decode never scores high enough.
 const PROBE_SECONDS: f64 = 30.0;
