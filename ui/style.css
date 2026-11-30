@@ -17,6 +17,8 @@
   --signal-green: #7dff9a;
   --signal-yellow: #ffe100;
   --signal-red: #ffcccc;
+  /* Errors: a plain red, 6.8:1 on the black display. */
+  --error-red: #ff5a5a;
   --bg: var(--screen);
   --surface: var(--display);
   --inset: var(--display);
@@ -2982,23 +2984,19 @@ select {
 }
 
 /* Shared error presentation for global, form, recording and diagnostic
-   errors: one box, at the panes' inset, the message on its first line. */
+   errors: a black display area with a square red frame, as the monitor's,
+   at the panes' inset. */
 :is(.error, .field-error):not([hidden]):not(:empty) {
   box-sizing: border-box;
   padding: var(--pad);
-  border: 1px solid var(--danger);
-  border-inline-start-width: 4px;
-  border-radius: 8px;
-  background: var(--danger-bg);
-  color: var(--danger);
-  font-size: var(--text-caption);
+  border: 2px solid var(--error-red);
+  border-radius: 0;
+  background: var(--display);
+  color: var(--error-red);
   line-height: 1.6;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   max-width: 100%;
-}
-:is(.error, .field-error):not([hidden]):not(:empty)::before {
-  content: "⚠ ";
 }
 :is(.error, .field-error)[hidden] {
   display: none !important;
