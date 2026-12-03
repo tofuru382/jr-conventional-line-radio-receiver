@@ -75,6 +75,15 @@ impl Monitor {
         t.pending.extend(activity);
         self.advance();
     }
+    /// Session time (µs) every live channel has decoded up to.
+    pub fn decided_until(&self) -> Option<u64> {
+        let now = Instant::now();
+        self.tracks
+            .iter()
+            .filter(|t| now.duration_since(t.updated) < Duration::from_secs(1))
+            .map(|t| t.progress)
+            .min()
+    }
     pub fn finish(&mut self) {
         // All workers have drained: no unseen acquisition frames remain. This
         // lets a short call at the very end of an IQ file be selected as well.

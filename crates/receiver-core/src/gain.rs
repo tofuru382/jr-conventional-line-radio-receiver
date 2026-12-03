@@ -13,6 +13,13 @@
 //! ADC noise then costs well under 1 dB of S/N), lower if the floor already
 //! rises faster than the gain there or the samples clip or come close to it.
 //!
+//! What decides in the end is what the channels decode: each sweep point
+//! also counts the frames decoded as voice or data (all channels, from the
+//! IQ of that point). When any were, the choice is among the gains within
+//! 10 % of the most frames, the one nearest the noise floor's choice; a
+//! tuner overloaded by stations the floor does not show then still loses.
+//! Without frames (nothing on the air) the floor alone decides.
+//!
 //! Afterwards clipping steps the gain down at once, and the sweep is
 //! repeated, only while no call is active, when the floor has moved for a
 //! while (another place, another interference) and every half hour. Every
@@ -39,6 +46,15 @@ const DRIFT_DB: f64 = 4.0;
 const DRIFT_S: f64 = 30.0;
 const RESWEEP_MIN_S: f64 = 300.0;
 const RESWEEP_EVERY_S: f64 = 1800.0;
+/// Fewer good frames than this at every sweep point: the floor decides.
+const MIN_GOOD_FRAMES: u64 = 5;
+/// How long the sweep waits for the channels to decode its last point.
+const COUNT_WAIT_S: f64 = 5.0;
+
+/// Good frames (decoded as voice or data, all channels) whose IQ lies in
+/// `[from, to)` µs of the session, once every channel has decoded past
+/// `to`; `None` until then.
+pub type FrameCount<'a> = &'a mut dyn FnMut(u64, u64) -> Option<u64>;
 
 /// One block's measurements.
 #[derive(Clone, Copy, Debug, Default)]
@@ -49,6 +65,8 @@ pub struct Window {
     pub clipped: u64,
     pub samples: u64,
     pub peak: f32,
+    /// Session time (µs of IQ) at the end of the block.
+    pub end_us: u64,
 }
 
 /// For the app's display.
@@ -79,6 +97,9 @@ struct Point {
     floor_db: f64,
     clipping: u64,
     peak: f32,
+    /// The IQ measured (µs) and the good frames decoded from it.
+    span: (u64, u64),
+    good: Option<u64>,
 }
 
 #[derive(Default)]
@@ -88,9 +109,14 @@ struct Accumulator {
     peak: f32,
     floor: f64,
     floors: u64,
+    span: Option<(u64, u64)>,
 }
 impl Accumulator {
-    fn add(&mut self, w: &Window) {
+    fn add(&mut self, w: &Window, rate: f64) {
+        let from = w
+            .end_us
+            .saturating_sub((w.samples as f64 / rate * 1e6) as u64);
+        self.span = Some((self.span.map_or(from, |s| s.0), w.end_us));
         self.samples += w.samples;
         self.clipped += w.clipped;
         self.peak = self.peak.max(w.peak);
@@ -109,7 +135,15 @@ impl Accumulator {
 }
 
 enum Phase {
-    Sweep { next: usize, points: Vec<Point> },
+    Sweep {
+        next: usize,
+        points: Vec<Point>,
+    },
+    /// All points measured; waiting for the channels to decode the last.
+    Count {
+        points: Vec<Point>,
+        waited: u64,
+    },
     Track,
 }
 
@@ -166,7 +200,7 @@ impl GainOptimizer {
     pub fn status(&self) -> GainStatus {
         GainStatus {
             phase: match self.phase {
-                Phase::Sweep { .. } => "sweeping",
+                Phase::Sweep { .. } | Phase::Count { .. } => "sweeping",
                 Phase::Track => "tracking",
             },
             gain_db: Some(self.table[self.index]),
@@ -216,13 +250,27 @@ impl GainOptimizer {
 
     /// Feeds one block; `idle` means no call is active (a sweep may start).
     /// Returns a gain (dB) to set now.
-    pub fn observe(&mut self, w: &Window, idle: bool) -> Option<f64> {
+    pub fn observe(&mut self, w: &Window, idle: bool, count: FrameCount) -> Option<f64> {
         self.since_sweep += w.samples;
+        if let Phase::Count { points, waited } = &mut self.phase {
+            *waited += w.samples;
+            let late = *waited as f64 / self.rate >= COUNT_WAIT_S;
+            let mut ready = true;
+            for p in points.iter_mut().filter(|p| p.good.is_none()) {
+                p.good = count(p.span.0, p.span.1).or(late.then_some(0));
+                ready &= p.good.is_some();
+            }
+            if !ready {
+                return None;
+            }
+            let points = std::mem::take(points);
+            return Some(self.finish_sweep(&points));
+        }
         if self.skip > 0 {
             self.skip = self.skip.saturating_sub(w.samples);
             return None;
         }
-        self.acc.add(w);
+        self.acc.add(w, self.rate);
         if self.acc.samples < self.measure {
             return None;
         }
@@ -235,6 +283,8 @@ impl GainOptimizer {
                     floor_db: acc.floor_db().unwrap_or(f64::NAN),
                     clipping: acc.clipping(),
                     peak: acc.peak,
+                    span: acc.span.unwrap_or_default(),
+                    good: None,
                 });
                 if *next < plan.len() {
                     let index = plan[*next];
@@ -242,24 +292,34 @@ impl GainOptimizer {
                     return Some(self.set_index(index));
                 }
                 let points = std::mem::take(points);
-                let (index, rise) = choose(&self.table, &points);
-                self.phase = Phase::Track;
-                self.since_sweep = 0;
-                self.baseline = None;
-                self.drift = 0;
-                self.strikes = 0;
-                self.rise = rise;
-                self.note = Some(match rise {
-                    Some(rise) => format!(
-                        "雑音の量から {:.1} dB を選びました（ADC の雑音より {rise:.1} dB 上）",
-                        self.table[index]
-                    ),
-                    None => format!("{:.1} dB を選びました", self.table[index]),
-                });
-                Some(self.set_index(index))
+                self.phase = Phase::Count { points, waited: 0 };
+                None
             }
+            Phase::Count { .. } => None,
             Phase::Track => self.track(&acc, idle),
         }
+    }
+
+    fn finish_sweep(&mut self, points: &[Point]) -> f64 {
+        let choice = choose(&self.table, points);
+        let index = choice.index;
+        self.phase = Phase::Track;
+        self.since_sweep = 0;
+        self.baseline = None;
+        self.drift = 0;
+        self.strikes = 0;
+        self.rise = choice.rise;
+        let gain = self.table[index];
+        self.note = Some(match (choice.frames_per_s, choice.rise) {
+            (Some(f), _) => format!(
+                "受信できたフレームの多い {gain:.1} dB を選びました（毎秒 {f:.0} フレーム）"
+            ),
+            (None, Some(rise)) => {
+                format!("雑音の量から {gain:.1} dB を選びました（ADC の雑音より {rise:.1} dB 上）")
+            }
+            (None, None) => format!("{gain:.1} dB を選びました"),
+        });
+        self.set_index(index)
     }
 
     fn track(&mut self, acc: &Accumulator, idle: bool) -> Option<f64> {
@@ -312,10 +372,52 @@ impl GainOptimizer {
     }
 }
 
-/// The sweep's choice: the lowest gain whose floor stands [`FLOOR_RISE_DB`]
-/// above the lowest gain's, not past intermodulation, clipping or
-/// [`PEAK_LIMIT`]; and that floor rise.
-fn choose(table: &[f64], points: &[Point]) -> (usize, Option<f64>) {
+struct Choice {
+    index: usize,
+    /// Its floor above the ADC's.
+    rise: Option<f64>,
+    /// The most good frames a second at any point, when frames decided.
+    frames_per_s: Option<f64>,
+}
+
+/// The sweep's choice: by the floor ([`choose_by_floor`]) unless frames were
+/// decoded; then the gain nearest that choice among those within 10 % of
+/// the most good frames.
+fn choose(table: &[f64], points: &[Point]) -> Choice {
+    let (by_floor, floor_rise) = choose_by_floor(table, points);
+    let adc = points.iter().map(|p| p.floor_db).find(|f| f.is_finite());
+    let best = points.iter().filter_map(|p| p.good).max().unwrap_or(0);
+    if best < MIN_GOOD_FRAMES {
+        return Choice {
+            index: by_floor,
+            rise: floor_rise,
+            frames_per_s: None,
+        };
+    }
+    let distance = |p: &&Point| (table[p.index] - table[by_floor]).abs();
+    let pick = points
+        .iter()
+        .filter(|p| p.good.unwrap_or(0) * 10 >= best * 9)
+        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+        .expect("the best point qualifies");
+    let seconds = points
+        .iter()
+        .find(|p| p.good == Some(best))
+        .map_or(1.0, |p| (p.span.1.saturating_sub(p.span.0)) as f64 / 1e6)
+        .max(1e-3);
+    Choice {
+        index: pick.index,
+        rise: adc
+            .filter(|_| pick.floor_db.is_finite())
+            .map(|adc| pick.floor_db - adc),
+        frames_per_s: Some(best as f64 / seconds),
+    }
+}
+
+/// The lowest gain whose floor stands [`FLOOR_RISE_DB`] above the lowest
+/// gain's, not past intermodulation, clipping or [`PEAK_LIMIT`]; and that
+/// floor rise.
+fn choose_by_floor(table: &[f64], points: &[Point]) -> (usize, Option<f64>) {
     let usable: Vec<&Point> = points.iter().filter(|p| p.floor_db.is_finite()).collect();
     let Some(adc) = usable.first().map(|p| p.floor_db) else {
         // No floor at all: the highest gain that neither clips nor peaks.
@@ -411,6 +513,7 @@ mod tests {
                         .log10();
             let samples = (RATE * 0.04) as u64;
             Window {
+                end_us: 0,
                 floor_db: Some(floor),
                 clipped: if gain > self.clip_from {
                     samples / 20
@@ -433,12 +536,60 @@ mod tests {
     ) -> Vec<f64> {
         let mut set = Vec::new();
         for _ in 0..(seconds / 0.04) as usize {
-            if let Some(g) = opt.observe(&model.window(*gain), idle) {
+            if let Some(g) = opt.observe(&model.window(*gain), idle, &mut |_, _| Some(0)) {
                 *gain = g;
                 set.push(g);
             }
         }
         set
+    }
+
+    #[test]
+    fn decoded_frames_overrule_the_floor() {
+        // The floor alone points at about 37 dB, but out-of-band stations
+        // desensitize the tuner from 30 dB on: frames are best at 25-30 dB.
+        let model = Model {
+            imd_from: 100.0,
+            clip_from: 100.0,
+            extra: 0.0,
+        };
+        let frames = |gain: f64| -> u64 {
+            if gain < 15.0 {
+                0
+            } else if gain <= 31.0 {
+                10
+            } else {
+                3
+            }
+        };
+        let (mut opt, mut gain) = GainOptimizer::new(&GAINS_TENTH_DB, RATE).unwrap();
+        // The gain in force over each 40 ms block, by session time.
+        let mut history: Vec<(u64, f64)> = Vec::new();
+        let mut now = 0u64;
+        for _ in 0..(25.0 / 0.04) as usize {
+            now += 40_000;
+            history.push((now, gain));
+            let mut w = model.window(gain);
+            w.end_us = now;
+            let mut count = |from: u64, to: u64| {
+                // Channels lag the session by 200 ms.
+                (now >= to + 200_000).then(|| {
+                    history
+                        .iter()
+                        .filter(|(end, _)| *end > from && *end <= to)
+                        .map(|(_, g)| frames(*g))
+                        .sum()
+                })
+            };
+            if let Some(g) = opt.observe(&w, true, &mut count) {
+                gain = g;
+            }
+        }
+        assert_eq!(opt.status().phase, "tracking");
+        assert!((15.0..=31.0).contains(&gain), "{gain}");
+        // Of the equally good gains, the one nearest the floor's choice.
+        assert!(gain >= 29.0, "{gain}");
+        assert!(opt.status().note.unwrap().contains("フレーム"));
     }
 
     #[test]

@@ -954,6 +954,7 @@ fn run(
     // Automatic frequency correction (f64 bits, Hz), set by this thread from
     // the synchronised channels and applied by every worker.
     let tuning = Arc::new(AtomicU64::new(0f64.to_bits()));
+    let good_frames = Arc::new(GoodFrames::default());
     for (channel_index, (pipe, ch)) in pipelines
         .into_iter()
         .zip(channels.iter().cloned())
@@ -969,6 +970,7 @@ fn run(
             monitor: monitor.clone(),
             tuning: tuning.clone(),
             channel: ch,
+            good_frames: good_frames.clone(),
         };
         let name = format!("channel-{}", pipe.config.id);
         let h = thread::Builder::new()
@@ -1228,13 +1230,37 @@ fn run(
                         if idle.0.elapsed() >= Duration::from_secs(1) {
                             idle = (Instant::now(), crate::lock(monitor).snapshot().1.is_empty());
                         }
+                        let end_us = (samples as f64 / rate * 1e6) as u64;
                         let window = crate::gain::Window {
                             floor_db: floor,
                             clipped,
                             samples: n as u64,
                             peak,
+                            end_us,
                         };
-                        if let Some(db) = opt.observe(&window, idle.1) {
+                        let sweeping = opt.status().phase == "sweeping";
+                        good_frames.counting.store(sweeping, Ordering::Relaxed);
+                        {
+                            // Long enough for the slowest sweep point.
+                            let mut times = crate::lock(&good_frames.times);
+                            while times.front().is_some_and(|&t| t + 60_000_000 < end_us) {
+                                times.pop_front();
+                            }
+                            if !sweeping {
+                                times.clear();
+                            }
+                        }
+                        let mut count = |from: u64, to: u64| {
+                            // Frames are reported a little after their IQ.
+                            let decided = crate::lock(monitor).decided_until()?;
+                            (decided >= to + 500_000).then(|| {
+                                crate::lock(&good_frames.times)
+                                    .iter()
+                                    .filter(|&&t| t >= from && t < to)
+                                    .count() as u64
+                            })
+                        };
+                        if let Some(db) = opt.observe(&window, idle.1, &mut count) {
                             let outcome = source.apply(&Control {
                                 gain_db: Some(Some(db)),
                                 ..Control::default()
@@ -1334,6 +1360,14 @@ struct Worker {
     monitor: Arc<Mutex<Monitor>>,
     tuning: Arc<AtomicU64>,
     channel: Arc<Mutex<Channel>>,
+    good_frames: Arc<GoodFrames>,
+}
+/// While the gain optimizer sweeps: the session time (µs) of every frame a
+/// channel decoded as voice or data (see [`crate::gain::FrameCount`]).
+#[derive(Default)]
+struct GoodFrames {
+    counting: AtomicBool,
+    times: Mutex<VecDeque<u64>>,
 }
 /// Failures within [`RESTART_WINDOW`] after which a channel stops.
 const MAX_RESTARTS: usize = 3;
@@ -1456,6 +1490,11 @@ impl Worker {
                 }
                 if event.corrected_bits.is_some() {
                     activity.push(Activity::Voice(time));
+                }
+                if (event.speech.is_some() || event.data.is_some())
+                    && self.good_frames.counting.load(Ordering::Relaxed)
+                {
+                    crate::lock(&self.good_frames.times).push_back(time);
                 }
                 self.recording.push_frame(&channel_id, event);
             })?;

@@ -61,7 +61,7 @@ export function makeTuning(values, kind) {
     gain_db: gain,
     ppm,
     bias_tee: values.bias_tee === true,
-    gain_optimize: values.gain_auto === "optimize",
+    gain_optimize: values.gain_auto !== "max",
   };
 }
 export function makeInput(values, channels) {
@@ -121,7 +121,7 @@ export function makeInput(values, channels) {
         gain_db,
         ppm: number("ppm", -488, 488, true),
         bias_tee: values.bias_tee === true,
-        gain_optimize: values["gain-auto"] === "optimize",
+        gain_optimize: values["gain-auto"] !== "max",
       },
     };
   }
@@ -154,7 +154,7 @@ export function makeInput(values, channels) {
         gain_db,
         ppm,
         bias_tee: values.bias_tee === true,
-        gain_optimize: values["gain-auto"] === "optimize",
+        gain_optimize: values["gain-auto"] !== "max",
       },
     };
   }

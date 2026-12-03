@@ -2678,8 +2678,8 @@ test("gain and ppm changes while receiving are sent without restarting", async (
   await new Promise((resolve) => setImmediate(resolve));
   const tuning = ui.calls.filter((c) => c.command === "set_tuning");
   assert.equal(tuning.length, 2);
-  assert.deepEqual(tuning[0].args.control, { gain_db: 30.5, ppm: 0, bias_tee: false, gain_optimize: false });
-  assert.deepEqual(tuning[1].args.control, { gain_db: 30.5, ppm: 0, bias_tee: true, gain_optimize: false });
+  assert.deepEqual(tuning[0].args.control, { gain_db: 30.5, ppm: 0, bias_tee: false, gain_optimize: true });
+  assert.deepEqual(tuning[1].args.control, { gain_db: 30.5, ppm: 0, bias_tee: true, gain_optimize: true });
   assert.equal(ui.calls.filter((c) => c.command === "start").length, 1);
 });
 
@@ -2711,20 +2711,20 @@ test("the automatic gain method is offered for RTL-TCP and USB, sent live and sa
   const ui = await setup(t);
   const { $ } = ui;
   assert.equal($("gain-auto-group").hidden, false);
-  assert.equal($("gain-auto").value, "clip");
-  await ui.change("gain-auto", "optimize");
+  // The default checks what decodes.
+  assert.equal($("gain-auto").value, "decode");
   await ui.click("start");
   const started = ui.calls.filter((c) => c.command === "start").at(-1).args;
   assert.equal(JSON.stringify(started).includes('"gain_optimize":true'), true, JSON.stringify(started));
   const at = (gain) => ({ status: { ...status(), gain }, audio: [] });
   ui.setSnapshot(at({ phase: "sweeping", gain_db: 7.7, note: "最適なゲインを探しています", floor_rise_db: null }));
   await ui.poll();
-  assert.equal($("gain-status").textContent, "最適なゲインを探しています…（15 秒ほど受信が乱れることがあります）");
-  ui.setSnapshot(at({ phase: "tracking", gain_db: 37.2, note: "雑音の量から 37.2 dB を選びました（ADC の雑音より 8.1 dB 上）", floor_rise_db: 8.1 }));
+  assert.equal($("gain-status").textContent, "最適なゲインを探しています…（20 秒ほど受信が乱れることがあります）");
+  ui.setSnapshot(at({ phase: "tracking", gain_db: 29.7, note: "受信できたフレームの多い 29.7 dB を選びました（毎秒 320 フレーム）", floor_rise_db: 6.0 }));
   await ui.poll();
-  assert.match($("gain-status").textContent, /^雑音の量から 37\.2 dB を選びました/);
+  assert.match($("gain-status").textContent, /^受信できたフレームの多い 29\.7 dB/);
   // Switching back while receiving is sent at once.
-  await ui.change("gain-auto", "clip");
+  await ui.change("gain-auto", "max");
   const tuning = ui.calls.filter((c) => c.command === "set_tuning").at(-1).args.control;
   assert.deepEqual(tuning, { gain_db: null, ppm: 0, bias_tee: false, gain_optimize: false });
   // A manual gain makes the method irrelevant.
@@ -2732,13 +2732,27 @@ test("the automatic gain method is offered for RTL-TCP and USB, sent live and sa
   assert.equal($("gain-auto").disabled, true);
   assert.equal($("gain-status").textContent, "");
   await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(ui.preferences.value.input.gain_auto, "clip");
+  assert.equal(ui.preferences.value.input.gain_auto, "max");
   // Not for SoapySDR or IQ files.
   await ui.click("start");
   await ui.change("input-kind", "wave");
   assert.equal($("gain-auto-group").hidden, true);
 });
 
+test("a gain method saved by an earlier version becomes the one that checks what decodes", async (t) => {
+  for (const old of ["clip", "optimize"]) {
+    const preferences = {
+      value: {
+        version: 1,
+        preset_file: null,
+        input: { kind: "rtl_tcp", profile: "east", center: "352.603125", rate: "240000", gain: "", host: "127.0.0.1", port: "1234", ppm: "0", args: "", rx_channel: "0", antenna: "", path: "", gain_auto: old },
+        output: { enabled: false, directory: null, audio: true, raw_frames: false, data_messages: false },
+      },
+    };
+    const ui = await setup(t, { preferences });
+    assert.equal(ui.$("gain-auto").value, "decode", old);
+  }
+});
 test("pushed monitor audio plays without polling for it and follows the automatic choice", async (t) => {
   let channel;
   const ui = await setup(t, {

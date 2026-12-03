@@ -906,7 +906,9 @@ async function restorePreferences(initial = false) {
       if (key !== "profile") $(id).value = saved.input[key] ?? "";
     $("bias-tee").checked = !platform.android && saved.input.bias_tee === true;
     $("wave-fast").checked = saved.input.wave_fast === true;
-    if (!$("gain-auto").value) $("gain-auto").value = "clip";
+    // Earlier versions saved "clip" (then the default) or "optimize": both
+    // now get the method that checks what decodes.
+    if (!$("gain-auto").value) $("gain-auto").value = "decode";
     const args = $("args").value;
     if (args) {
       const option = el("option", "保存済みのデバイス");
@@ -2499,7 +2501,7 @@ function renderGainStatus(g) {
   const text = !shown
     ? ""
     : g.phase === "sweeping"
-      ? `${g.note ?? "最適なゲインを探しています"}…（15 秒ほど受信が乱れることがあります）`
+      ? `${g.note ?? "最適なゲインを探しています"}…（20 秒ほど受信が乱れることがあります）`
       : g.note ?? (g.gain_db != null ? `ゲイン ${g.gain_db.toFixed(1)} dB` : "");
   if ($("gain-status").textContent !== text) $("gain-status").textContent = text;
 }
