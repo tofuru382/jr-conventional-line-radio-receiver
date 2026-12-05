@@ -20,6 +20,14 @@
 //! tuner overloaded by stations the floor does not show then still loses.
 //! Without frames (nothing on the air) the floor alone decides.
 //!
+//! One pass compares gains measured at different moments, and what is on
+//! the air changes meanwhile (a call starts, a train passes). So the gains
+//! that came close to the best (the lowest, the highest and the pass's own
+//! choice among them) are then measured again in turns, [`ROUNDS`] times
+//! each in a rotating order, and the frames of those turns decide: a change
+//! on the air then falls on every candidate alike. A pass stops early at a
+//! gain that clips heavily; higher gains would only clip more.
+//!
 //! Afterwards clipping steps the gain down at once, and the sweep is
 //! repeated, only while no call is active, when the floor has moved for a
 //! while (another place, another interference) and every half hour. Every
@@ -50,6 +58,12 @@ const RESWEEP_EVERY_S: f64 = 1800.0;
 const MIN_GOOD_FRAMES: u64 = 5;
 /// How long the sweep waits for the channels to decode its last point.
 const COUNT_WAIT_S: f64 = 5.0;
+/// Gains with at least this share of the most frames are measured again…
+const CANDIDATE_SHARE: f64 = 0.6;
+/// …at most this many (spread over them),
+const CANDIDATES: usize = 3;
+/// …this many times each, in turns.
+const ROUNDS: usize = 3;
 
 /// Good frames (decoded as voice or data, all channels) whose IQ lies in
 /// `[from, to)` µs of the session, once every channel has decoded past
@@ -100,6 +114,8 @@ struct Point {
     /// The IQ measured (µs) and the good frames decoded from it.
     span: (u64, u64),
     good: Option<u64>,
+    /// How long (µs) the frames were counted over.
+    measured: u64,
 }
 
 #[derive(Default)]
@@ -136,13 +152,19 @@ impl Accumulator {
 
 enum Phase {
     Sweep {
+        /// Tuner indices to measure, in order; `next` is the one after the
+        /// current.
+        plan: Vec<usize>,
         next: usize,
         points: Vec<Point>,
+        /// During the second stage (the candidates in turns): the first.
+        first: Option<Vec<Point>>,
     },
     /// All points measured; waiting for the channels to decode the last.
     Count {
         points: Vec<Point>,
         waited: u64,
+        first: Option<Vec<Point>>,
     },
     Track,
 }
@@ -228,11 +250,13 @@ impl GainOptimizer {
     }
 
     fn start_sweep(&mut self, why: Option<&str>) -> f64 {
-        let points = self.sweep_points();
-        self.index = points[0];
+        let plan = self.sweep_points();
+        self.index = plan[0];
         self.phase = Phase::Sweep {
+            plan,
             next: 1,
             points: Vec::new(),
+            first: None,
         };
         self.note = Some(match why {
             Some(why) => format!("{why}ため、最適なゲインを探しています"),
@@ -252,7 +276,12 @@ impl GainOptimizer {
     /// Returns a gain (dB) to set now.
     pub fn observe(&mut self, w: &Window, idle: bool, count: FrameCount) -> Option<f64> {
         self.since_sweep += w.samples;
-        if let Phase::Count { points, waited } = &mut self.phase {
+        if let Phase::Count {
+            points,
+            waited,
+            first,
+        } = &mut self.phase
+        {
             *waited += w.samples;
             let late = *waited as f64 / self.rate >= COUNT_WAIT_S;
             let mut ready = true;
@@ -264,7 +293,10 @@ impl GainOptimizer {
                 return None;
             }
             let points = std::mem::take(points);
-            return Some(self.finish_sweep(&points));
+            return Some(match first.take() {
+                None => self.after_first_pass(points),
+                Some(first) => self.finish_sweep(&in_turns(&first, &points)),
+            });
         }
         if self.skip > 0 {
             self.skip = self.skip.saturating_sub(w.samples);
@@ -275,29 +307,74 @@ impl GainOptimizer {
             return None;
         }
         let acc = std::mem::take(&mut self.acc);
-        let plan = self.sweep_points();
         match &mut self.phase {
-            Phase::Sweep { next, points } => {
+            Phase::Sweep {
+                plan,
+                next,
+                points,
+                first,
+            } => {
+                let span = acc.span.unwrap_or_default();
                 points.push(Point {
                     index: self.index,
                     floor_db: acc.floor_db().unwrap_or(f64::NAN),
                     clipping: acc.clipping(),
                     peak: acc.peak,
-                    span: acc.span.unwrap_or_default(),
+                    span,
                     good: None,
+                    measured: span.1.saturating_sub(span.0),
                 });
-                if *next < plan.len() {
+                // Higher gains than one clipping heavily only clip more.
+                let clipping = first.is_none() && acc.clipping() >= 4 * HEAVY_CLIPPING;
+                if *next < plan.len() && !clipping {
                     let index = plan[*next];
                     *next += 1;
                     return Some(self.set_index(index));
                 }
                 let points = std::mem::take(points);
-                self.phase = Phase::Count { points, waited: 0 };
+                let first = first.take();
+                self.phase = Phase::Count {
+                    points,
+                    waited: 0,
+                    first,
+                };
                 None
             }
             Phase::Count { .. } => None,
             Phase::Track => self.track(&acc, idle),
         }
+    }
+
+    /// The first pass is counted: measure its best gains again in turns, or
+    /// decide now when frames cannot (none decoded, or a single candidate).
+    fn after_first_pass(&mut self, points: Vec<Point>) -> f64 {
+        let plan = candidates(&self.table, &points);
+        if plan.len() < 2 {
+            return self.finish_sweep(&points);
+        }
+        let gains: Vec<String> = plan
+            .iter()
+            .map(|&i| format!("{:.1}", self.table[i]))
+            .collect();
+        self.note = Some(format!(
+            "{} dB を交互に受信して比べています",
+            gains.join(" / ")
+        ));
+        // Rotating order: each candidate comes first, middle and last once.
+        let turns: Vec<usize> = (0..ROUNDS)
+            .flat_map(|round| {
+                let plan = &plan;
+                (0..plan.len()).map(move |k| plan[(k + round) % plan.len()])
+            })
+            .collect();
+        let index = turns[0];
+        self.phase = Phase::Sweep {
+            plan: turns,
+            next: 1,
+            points: Vec::new(),
+            first: Some(points),
+        };
+        self.set_index(index)
     }
 
     fn finish_sweep(&mut self, points: &[Point]) -> f64 {
@@ -403,7 +480,7 @@ fn choose(table: &[f64], points: &[Point]) -> Choice {
     let seconds = points
         .iter()
         .find(|p| p.good == Some(best))
-        .map_or(1.0, |p| (p.span.1.saturating_sub(p.span.0)) as f64 / 1e6)
+        .map_or(1.0, |p| p.measured as f64 / 1e6)
         .max(1e-3);
     Choice {
         index: pick.index,
@@ -412,6 +489,63 @@ fn choose(table: &[f64], points: &[Point]) -> Choice {
             .map(|adc| pick.floor_db - adc),
         frames_per_s: Some(best as f64 / seconds),
     }
+}
+
+/// The gains of the first pass worth measuring again: of those with at
+/// least [`CANDIDATE_SHARE`] of the most frames, the lowest, the highest and
+/// the first pass's own choice (or the middle one), so that the turns span
+/// every gain that may be best. None when frames do not decide.
+fn candidates(table: &[f64], points: &[Point]) -> Vec<usize> {
+    let best = points.iter().filter_map(|p| p.good).max().unwrap_or(0);
+    if best < MIN_GOOD_FRAMES {
+        return Vec::new();
+    }
+    let mut good: Vec<usize> = points
+        .iter()
+        .filter(|p| p.good.unwrap_or(0) as f64 >= best as f64 * CANDIDATE_SHARE)
+        .map(|p| p.index)
+        .collect();
+    good.sort_unstable();
+    good.dedup();
+    if good.len() <= CANDIDATES {
+        return good;
+    }
+    let (low, high) = (good[0], good[good.len() - 1]);
+    let own = choose(table, points).index;
+    let third = if own != low && own != high {
+        own
+    } else {
+        good[good.len() / 2]
+    };
+    let mut plan = vec![low, third, high];
+    plan.sort_unstable();
+    plan
+}
+
+/// The first pass with the candidates' frames replaced by their turns' sums
+/// (the other gains no longer compete); floors stay from the first pass.
+fn in_turns(first: &[Point], turns: &[Point]) -> Vec<Point> {
+    first
+        .iter()
+        .map(|p| {
+            let mine: Vec<&Point> = turns.iter().filter(|t| t.index == p.index).collect();
+            if mine.is_empty() {
+                return Point { good: None, ..*p };
+            }
+            Point {
+                good: Some(mine.iter().map(|t| t.good.unwrap_or(0)).sum()),
+                measured: mine.iter().map(|t| t.measured).sum(),
+                clipping: mine
+                    .iter()
+                    .map(|t| t.clipping)
+                    .max()
+                    .unwrap_or(0)
+                    .max(p.clipping),
+                peak: mine.iter().map(|t| t.peak).fold(p.peak, f32::max),
+                ..*p
+            }
+        })
+        .collect()
 }
 
 /// The lowest gain whose floor stands [`FLOOR_RISE_DB`] above the lowest
@@ -566,7 +700,7 @@ mod tests {
         // The gain in force over each 40 ms block, by session time.
         let mut history: Vec<(u64, f64)> = Vec::new();
         let mut now = 0u64;
-        for _ in 0..(25.0 / 0.04) as usize {
+        for _ in 0..(50.0 / 0.04) as usize {
             now += 40_000;
             history.push((now, gain));
             let mut w = model.window(gain);
@@ -590,6 +724,68 @@ mod tests {
         // Of the equally good gains, the one nearest the floor's choice.
         assert!(gain >= 29.0, "{gain}");
         assert!(opt.status().note.unwrap().contains("フレーム"));
+    }
+
+    /// Runs a sweep where the good frames a 40 ms block brings depend on the
+    /// gain then in force and on the session time (s); returns the choice.
+    fn sweep_with_frames(frames: impl Fn(f64, f64) -> u64) -> (f64, GainOptimizer) {
+        let model = Model {
+            imd_from: 100.0,
+            clip_from: 100.0,
+            extra: 0.0,
+        };
+        let (mut opt, mut gain) = GainOptimizer::new(&GAINS_TENTH_DB, RATE).unwrap();
+        let mut history: Vec<(u64, f64)> = Vec::new();
+        let mut now = 0u64;
+        for _ in 0..(60.0 / 0.04) as usize {
+            now += 40_000;
+            history.push((now, gain));
+            let mut w = model.window(gain);
+            w.end_us = now;
+            let mut count = |from: u64, to: u64| {
+                (now >= to + 200_000).then(|| {
+                    history
+                        .iter()
+                        .filter(|(end, _)| *end > from && *end <= to)
+                        .map(|(end, g)| frames(*g, *end as f64 / 1e6))
+                        .sum()
+                })
+            };
+            if let Some(g) = opt.observe(&w, true, &mut count) {
+                gain = g;
+            }
+        }
+        assert_eq!(opt.status().phase, "tracking");
+        (gain, opt)
+    }
+
+    #[test]
+    fn a_call_starting_during_the_sweep_does_not_favour_the_later_gains() {
+        // Up to 31 dB the tuner decodes best; above, stations desensitize
+        // it. Midway through the first pass (from 33 dB on) a call adds
+        // frames, so the higher gains look best in that pass.
+        let (gain, opt) = sweep_with_frames(|gain, t| {
+            let base = if gain < 15.0 {
+                0
+            } else if gain <= 31.0 {
+                10
+            } else {
+                7
+            };
+            base + if t > 10.0 { 4 } else { 0 }
+        });
+        assert!((15.0..=31.0).contains(&gain), "{gain}");
+        assert!(opt.status().note.unwrap().contains("フレーム"));
+    }
+
+    #[test]
+    fn a_steady_rise_over_the_sweep_still_ends_near_the_floor_choice() {
+        // Frames rise steadily over time: with one pass the highest gain
+        // would always look best.
+        let (gain, _) =
+            sweep_with_frames(|gain, t| if gain < 15.0 { 0 } else { 8 + (t / 2.0) as u64 });
+        // All candidates are alike in turns: the nearest the floor's choice.
+        assert!((33.0..=41.0).contains(&gain), "{gain}");
     }
 
     #[test]

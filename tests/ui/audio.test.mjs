@@ -208,8 +208,22 @@ test("leveler raises quiet speech, keeps loud speech unclipped and never boosts 
   assert.ok(loud.every((s) => s > -32768 && s < 32767));
   const hiss = toneAt(0.012, 16000);
   const quietLeveler = new Leveler();
-  assert.deepEqual(quietLeveler.process(hiss), hiss);
+  assert.ok(rms(quietLeveler.process(hiss)) <= rms(hiss));
   assert.equal(quietLeveler.gain, 1);
+});
+
+test("leveler turns the background between words down instead of raising it", () => {
+  // A speaker, then noise 20 dB below them (above the gate).
+  const l = new Leveler();
+  l.process(toneAt(0.2, 8000));
+  const held = l.gain;
+  const background = toneAt(0.02, 3200);
+  const out = l.process(background);
+  assert.ok(Math.abs(l.gain - held) < held * 0.05);
+  assert.ok(rms(out.slice(1600)) < rms(background.slice(1600)));
+  // Speech again plays at the speaker's gain at once.
+  const again = l.process(toneAt(0.2, 800));
+  assert.ok(rms(again.slice(160)) > rms(toneAt(0.2, 640)) * held * 0.9);
 });
 
 test("leveler brings a quiet transmission up within a quarter second", () => {

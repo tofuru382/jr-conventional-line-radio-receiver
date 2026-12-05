@@ -26,7 +26,7 @@ test("multiple routes deduplicate shared frequencies and keep exceptional ones",
 });
 
 test("all published routes fit their company profiles, with no phantom selection", () => {
-  assert.deepEqual([east, central, west].map((p) => p.routes.length), [112, 2, 19]);
+  assert.deepEqual([east, central, west].map((p) => p.routes.length), [113, 2, 19]);
   for (const p of [east, central, west]) {
     for (const r of p.routes) {
       assert.equal(resolveRouteSelection(p, [r.id], false).channels.length, 3);

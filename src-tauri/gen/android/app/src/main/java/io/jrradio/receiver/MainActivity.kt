@@ -119,7 +119,7 @@ class MainActivity : TauriActivity() {
       runOnUiThread { AudioRoute.reclaim(this@MainActivity) }
     }
 
-    /** Headphone, audio focus and media button counters (see [AudioRoute.state]). */
+    /** The audio focus, so a phone call pauses the live audio (see [AudioRoute.state]). */
     @JavascriptInterface fun audioRoute(): String = AudioRoute.state()
 
     /**

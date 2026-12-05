@@ -271,18 +271,21 @@ impl Resampler {
 
 /// Automatic level control for live playback: quiet speakers (a driver far
 /// from the microphone) are raised toward a common loudness, loud ones are
-/// left alone, and silence or background hiss is never amplified. Mirrors
-/// `Leveler` in ui/audio.mjs (the Web Audio path). Radio transmissions are
-/// short and each may be another speaker, so speech after a pause is measured
-/// afresh from unity gain instead of inheriting the last speaker's gain.
+/// left alone, and what is well below the speaker (hiss, noise and voices in
+/// the background between words) is turned down instead of being raised with
+/// the speech. Mirrors `Leveler` in ui/audio.mjs (the Web Audio path). The
+/// speaker's level follows loud speech at once but falls only slowly, so the
+/// gain holds through a sentence rather than rising in every gap. Radio
+/// transmissions are short and each may be another speaker, so speech after a
+/// pause is measured afresh from unity gain.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub mod leveler {
     /// Analysis block: 20 ms at 8 kHz.
     const BLOCK: usize = 160;
-    /// Target speech loudness (RMS, full scale = 1.0), about −18 dBFS.
-    const TARGET: f32 = 0.125;
+    /// The speaker's (peak) level after leveling, about −14 dBFS.
+    const TARGET: f32 = 0.2;
     /// Below this the block is silence, hiss or the synthesis's murmur
-    /// between words (about −40 dBFS): no boost.
+    /// between words (about −40 dBFS).
     const GATE: f32 = 0.01;
     /// At most +9 dB, so a distant speaker comes up without the codec's
     /// artefacts in their speech becoming loud; loud speech may be halved.
@@ -290,26 +293,38 @@ pub mod leveler {
     const MIN_GAIN: f32 = 0.5;
     /// Per block: follow louder speech, and turn down.
     const RISE: f32 = 0.5;
-    /// Per block: follow quieter speech.
-    const FALL: f32 = 0.15;
-    /// Per voiced block: turn up.
+    /// Per block: follow quieter speech (about 0.7 s).
+    const RELEASE: f32 = 0.03;
+    /// Per block: follow what is below the speaker, very slowly.
+    const DRIFT: f32 = 0.004;
+    /// Per speech block: turn up.
     const UP: f32 = 0.25;
+    /// Within 10 dB of the speaker's level: speech.
+    const SPEECH: f32 = 0.316;
+    /// More than 16 dB below the speaker: turned down…
+    const EXPAND: f32 = 0.15;
+    /// …by at most 12 dB,
+    const DEPTH: f32 = 0.25;
+    /// over about 80 ms, and back up at once.
+    const CLOSE: f32 = 0.25;
     /// 0.6 s without speech: the next speech is a new transmission.
     const PAUSE_BLOCKS: u32 = 30;
     /// It is measured quickly for its first 200 ms.
     const FRESH_BLOCKS: u32 = 10;
 
     pub struct Leveler {
-        envelope: f32,
+        level: f32,
         gain: f32,
+        expand: f32,
         quiet: u32,
         fresh: u32,
     }
     impl Default for Leveler {
         fn default() -> Self {
             Self {
-                envelope: TARGET,
+                level: TARGET,
                 gain: 1.0,
+                expand: 1.0,
                 quiet: PAUSE_BLOCKS,
                 fresh: 0,
             }
@@ -333,30 +348,29 @@ pub mod leveler {
                         // The gain changes in silence, so no click.
                         self.fresh = FRESH_BLOCKS;
                         self.gain = 1.0;
-                        self.envelope = TARGET;
+                        self.expand = 1.0;
+                        self.level = rms;
                     }
                     self.quiet = 0;
-                    let rate = if rms > self.envelope || self.fresh > 0 {
-                        RISE
-                    } else {
-                        FALL
-                    };
-                    self.envelope += (rms - self.envelope) * rate;
                 } else {
                     self.quiet = self.quiet.saturating_add(1);
                 }
-                let peak = block
-                    .iter()
-                    .map(|s| s.unsigned_abs() as f32 / 32768.0)
-                    .fold(0.0_f32, f32::max);
-                let headroom = 0.88 / peak.max(GATE);
-                let wanted = (TARGET / self.envelope.max(GATE))
-                    .min(headroom)
-                    .clamp(MIN_GAIN, MAX_GAIN);
-                // Turn down fast, turn up quickly but only while someone speaks.
+                let speech = voiced && (self.fresh > 0 || rms > self.level * SPEECH);
+                if voiced {
+                    let rate = if rms > self.level || self.fresh > 0 {
+                        RISE
+                    } else if speech {
+                        RELEASE
+                    } else {
+                        DRIFT
+                    };
+                    self.level += (rms - self.level) * rate;
+                }
+                let wanted = (TARGET / self.level.max(GATE)).clamp(MIN_GAIN, MAX_GAIN);
+                // Turn down fast, turn up only while the speaker speaks.
                 let next = if wanted < self.gain {
                     self.gain + (wanted - self.gain) * RISE
-                } else if voiced {
+                } else if speech {
                     let up = if self.fresh > 0 { RISE } else { UP };
                     self.gain + (wanted - self.gain) * up
                 } else {
@@ -365,12 +379,23 @@ pub mod leveler {
                 if voiced && self.fresh > 0 {
                     self.fresh -= 1;
                 }
-                let step = (next - self.gain) / block.len() as f32;
+                // Downward expander relative to the speaker.
+                let open = (rms / (self.level * EXPAND)).clamp(DEPTH, 1.0);
+                let expand = if open > self.expand {
+                    open
+                } else {
+                    self.expand + (open - self.expand) * CLOSE
+                };
+                let n = block.len() as f32;
+                let step = (next - self.gain) / n;
+                let expand_step = (expand - self.expand) / n;
                 for (i, s) in block.iter_mut().enumerate() {
-                    let g = self.gain + step * (i + 1) as f32;
-                    *s = soft_limit(*s as f32 * if voiced { g } else { g.min(1.0) });
+                    let k = (i + 1) as f32;
+                    let g = (self.gain + step * k) * (self.expand + expand_step * k);
+                    *s = soft_limit(*s as f32 * g);
                 }
                 self.gain = next;
+                self.expand = expand;
             }
         }
     }
@@ -1043,13 +1068,31 @@ mod tests {
         let mut l = leveler::Leveler::default();
         l.process(&mut hiss);
         assert_eq!(l.gain(), 1.0);
-        assert_eq!(hiss, before);
+        assert!(rms(&hiss) <= rms(&before));
         // After quiet speech raised the gain, a pause keeps it (no pumping).
         let mut l = leveler::Leveler::default();
         l.process(&mut tone_at(0.03, 8_000));
         let raised = l.gain();
         l.process(&mut vec![0; 8_000]);
         assert!((l.gain() - raised).abs() < raised * 0.01);
+    }
+
+    #[test]
+    fn leveler_turns_down_the_background_between_words() {
+        // A speaker, then 0.4 s of noise 20 dB below them (above the gate):
+        // the noise must not be raised toward the target, and is turned down.
+        let mut l = leveler::Leveler::default();
+        l.process(&mut tone_at(0.2, 8_000));
+        let held = l.gain();
+        let background = tone_at(0.02, 3_200);
+        let mut out = background.clone();
+        l.process(&mut out);
+        assert!((l.gain() - held).abs() < held * 0.05, "{} {held}", l.gain());
+        assert!(rms(&out[1_600..]) < rms(&background[1_600..]));
+        // Speech again plays at the speaker's gain at once.
+        let mut again = tone_at(0.2, 800);
+        l.process(&mut again);
+        assert!(rms(&again[160..]) > rms(&tone_at(0.2, 640)) * held * 0.9);
     }
 
     #[test]

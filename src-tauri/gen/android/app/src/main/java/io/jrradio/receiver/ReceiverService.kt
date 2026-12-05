@@ -96,7 +96,6 @@ class ReceiverService : Service() {
     } else {
       ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(null), 0)
     }
-    AudioRoute.watch(this)
     watchThermal()
     if (wakeLock == null) {
       val power = getSystemService(Context.POWER_SERVICE) as PowerManager

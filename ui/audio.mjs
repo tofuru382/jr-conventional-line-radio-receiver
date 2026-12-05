@@ -11,17 +11,25 @@ const MAX_BUFFER_SECONDS = 1.5;
 
 // Automatic level control for live playback (mirrors native_audio::leveler in
 // src-tauri): raises quiet speakers toward a common loudness, leaves loud ones
-// alone and never amplifies silence or hiss. Recordings are not affected.
-// Radio transmissions are short and each may be another speaker, so speech
-// after a pause is re-measured quickly instead of inheriting the last gain.
+// alone, and turns down what is well below the speaker (hiss, noise and voices
+// in the background between words) instead of raising it with the speech.
+// The speaker's level follows loud speech at once but falls only slowly, so
+// the gain holds through a sentence rather than rising in every gap. Radio
+// transmissions are short and each may be another speaker, so speech after a
+// pause is measured afresh. Recordings are not affected.
 const BLOCK = 160; // 20 ms
-const TARGET = 0.125; // about −18 dBFS
+const TARGET = 0.2; // the speaker's (peak) level after leveling, about −14 dBFS
 const GATE = 0.01; // about −40 dBFS: silence, hiss or murmur between words below
 const MAX_GAIN = 2.8; // +9 dB: a distant speaker comes up, codec artefacts stay soft
 const MIN_GAIN = 0.5;
 const RISE = 0.5; // per block: follow louder speech, turn down
-const FALL = 0.15; // per block: follow quieter speech
-const UP = 0.25; // per voiced block: turn up
+const RELEASE = 0.03; // per block: follow quieter speech (about 0.7 s)
+const DRIFT = 0.004; // per block: what is below the speaker, very slowly
+const UP = 0.25; // per speech block: turn up
+const SPEECH = 0.316; // within 10 dB of the speaker's level: speech
+const EXPAND = 0.15; // more than 16 dB below the speaker: turned down
+const DEPTH = 0.25; // by at most 12 dB
+const CLOSE = 0.25; // per block: turn down over about 80 ms, back up at once
 const PAUSE_BLOCKS = 30; // 0.6 s without speech: next speech is new
 const FRESH_BLOCKS = 10; // re-measure it quickly for 200 ms
 function softLimit(x) {
@@ -30,8 +38,9 @@ function softLimit(x) {
   return Math.max(-32768, Math.min(32767, Math.round(limited * 32767)));
 }
 export class Leveler {
-  envelope = TARGET;
+  level = TARGET;
   gain = 1;
+  expand = 1;
   quiet = PAUSE_BLOCKS;
   fresh = 0;
   /** Returns a new Int16-range array; the input is not modified. */
@@ -49,28 +58,44 @@ export class Leveler {
           // happens in silence) and measure the speaker afresh.
           this.fresh = FRESH_BLOCKS;
           this.gain = 1;
-          this.envelope = TARGET;
+          this.expand = 1;
+          this.level = rms;
         }
         this.quiet = 0;
-        const rate = rms > this.envelope || this.fresh > 0 ? RISE : FALL;
-        this.envelope += (rms - this.envelope) * rate;
       } else this.quiet++;
+      const speech = voiced && (this.fresh > 0 || rms > this.level * SPEECH);
+      if (voiced) {
+        const rate =
+          rms > this.level || this.fresh > 0 ? RISE : speech ? RELEASE : DRIFT;
+        this.level += (rms - this.level) * rate;
+      }
       const wanted = Math.min(
         MAX_GAIN,
-        Math.max(MIN_GAIN, TARGET / Math.max(this.envelope, GATE)),
+        Math.max(MIN_GAIN, TARGET / Math.max(this.level, GATE)),
       );
-      // Turn down fast, turn up quickly but only while someone speaks.
+      // Turn down fast, turn up only while the speaker speaks.
       const next =
         wanted < this.gain
           ? this.gain + (wanted - this.gain) * RISE
-          : voiced
+          : speech
             ? this.gain + (wanted - this.gain) * (this.fresh > 0 ? RISE : UP)
             : this.gain;
       if (voiced && this.fresh > 0) this.fresh--;
-      const step = (next - this.gain) / (end - start);
-      for (let i = start; i < end; i++)
-        out[i] = softLimit(out[i] * (this.gain + step * (i - start + 1)));
+      // Downward expander relative to the speaker.
+      const open = Math.min(1, Math.max(DEPTH, rms / (this.level * EXPAND)));
+      const expand =
+        open > this.expand ? open : this.expand + (open - this.expand) * CLOSE;
+      const n = end - start;
+      const step = (next - this.gain) / n;
+      const expandStep = (expand - this.expand) / n;
+      for (let i = start; i < end; i++) {
+        const k = i - start + 1;
+        out[i] = softLimit(
+          out[i] * (this.gain + step * k) * (this.expand + expandStep * k),
+        );
+      }
       this.gain = next;
+      this.expand = expand;
     }
     return out;
   }

@@ -61,11 +61,10 @@ function syncAudioPush() {
     pushState = "";
   });
 }
-// Android: audio focus and the media session follow "listen" while
-// receiving (see AudioRoute.kt); its counters tell the page to mute.
+// Android: the audio focus follows "listen" while receiving (see
+// AudioRoute.kt), so a phone call can pause the live audio.
 let routeListening = false,
-  route = null,
-  routeMessage = "";
+  route = null;
 function syncAudioRoute() {
   if (!platform.android || !window.JrAndroid?.setListening) return;
   const listening = running && $("listen").checked;
@@ -73,21 +72,14 @@ function syncAudioRoute() {
   routeListening = listening;
   window.JrAndroid.setListening(listening);
 }
-function setListen(on, message) {
-  routeMessage = message;
-  if ($("listen").checked === on) return;
-  $("listen").checked = on;
-  $("listen").dispatchEvent(new Event("change"));
-}
-// Whether audio may play now. Unplugged headphones and another app taking the
-// audio for good turn "listen" off; a phone call pauses until it ends; a
-// headset button or the lock screen toggles "listen".
+// Whether audio may play now. Only the mute button turns "listen" off: a
+// phone call pauses the live audio until it ends, and nothing else (unplugged
+// headphones, another app playing) mutes it.
 // The recordings player plays in this same WebView, yet Android hands it the
-// audio focus as if it were another app. That loss must neither mute nor
-// pause the live audio, which keeps playing as it is; the focus is taken
-// back once the recording stops (so another app taking it later still
-// mutes). A recording paused while the app is in the background was most
-// likely paused by another app taking the audio: that one mutes.
+// audio focus as if it were another app. That must not pause the live audio;
+// the focus is taken back once the recording stops, so a phone call later
+// still pauses. A recording paused while the app is in the background was
+// most likely paused by another app taking the audio: that app keeps it.
 const OWN_PLAYBACK_GRACE_MS = 3000;
 let ownPlayback = false,
   ownPlaybackEnded = -Infinity;
@@ -99,11 +91,7 @@ function ownPlaybackStopped(event) {
   ownPlayback = false;
   ownPlaybackEnded = performance.now();
   if (!platform.android) return;
-  if (event.type === "pause" && document.visibilityState === "hidden") {
-    ownPlaybackEnded = -Infinity;
-    setListen(false, "ほかのアプリが音声を使い始めたため消音しました");
-    return;
-  }
+  if (event.type === "pause" && document.visibilityState === "hidden") return;
   window.JrAndroid?.reclaimAudioFocus?.();
 }
 $("recordings-player").addEventListener("play", () => {
@@ -119,16 +107,7 @@ function audioRouteOpen() {
   } catch {
     return true;
   }
-  const previous = route;
   route = next;
-  if (previous) {
-    if (next.noisy > previous.noisy)
-      setListen(false, "イヤホンの接続が切れたため消音しました");
-    else if (next.toggles > previous.toggles)
-      setListen(!$("listen").checked, "");
-    else if (next.focus === "lost" && previous.focus !== "lost" && !ownPlaybackRecent())
-      setListen(false, "ほかのアプリが音声を使い始めたため消音しました");
-  }
   if (next.focus === "transient" && !ownPlaybackRecent()) {
     resetAudio();
     return false;
@@ -1028,9 +1007,7 @@ function setControls() {
   $("preferences-retry").disabled = busy || (preferencesLoadFailed && running);
   $("total-enabled").textContent = enabled.size;
   renderMute();
-  $("audio-state").textContent = routeMessage && !$("listen").checked
-    ? routeMessage
-    : route?.focus === "transient" && $("listen").checked && !ownPlaybackRecent()
+  $("audio-state").textContent = route?.focus === "transient" && $("listen").checked && !ownPlaybackRecent()
       ? "通話中のため一時的に消音しています"
       : !$("listen").checked
     ? "消音中"
@@ -2419,7 +2396,6 @@ async function stopReception() {
   }
 }
 $("listen").addEventListener("change", () => {
-  if ($("listen").checked) routeMessage = "";
   syncNativeMonitor();
   resetAudio();
   prepareAudio().catch(fail);
@@ -2501,7 +2477,7 @@ function renderGainStatus(g) {
   const text = !shown
     ? ""
     : g.phase === "sweeping"
-      ? `${g.note ?? "最適なゲインを探しています"}…（20 秒ほど受信が乱れることがあります）`
+      ? `${g.note ?? "最適なゲインを探しています"}…（30 秒ほど受信が乱れることがあります）`
       : g.note ?? (g.gain_db != null ? `ゲイン ${g.gain_db.toFixed(1)} dB` : "");
   if ($("gain-status").textContent !== text) $("gain-status").textContent = text;
 }

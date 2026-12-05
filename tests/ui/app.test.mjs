@@ -2719,7 +2719,7 @@ test("the automatic gain method is offered for RTL-TCP and USB, sent live and sa
   const at = (gain) => ({ status: { ...status(), gain }, audio: [] });
   ui.setSnapshot(at({ phase: "sweeping", gain_db: 7.7, note: "最適なゲインを探しています", floor_rise_db: null }));
   await ui.poll();
-  assert.equal($("gain-status").textContent, "最適なゲインを探しています…（20 秒ほど受信が乱れることがあります）");
+  assert.equal($("gain-status").textContent, "最適なゲインを探しています…（30 秒ほど受信が乱れることがあります）");
   ui.setSnapshot(at({ phase: "tracking", gain_db: 29.7, note: "受信できたフレームの多い 29.7 dB を選びました（毎秒 320 フレーム）", floor_rise_db: 6.0 }));
   await ui.poll();
   assert.match($("gain-status").textContent, /^受信できたフレームの多い 29\.7 dB/);
@@ -2784,7 +2784,7 @@ test("pushed monitor audio plays without polling for it and follows the automati
   assert.ok(ui.playback.length > 0, "the pushed frame was scheduled");
 });
 
-test("Android mutes when headphones are unplugged and pauses during a call", async (t) => {
+test("Android pauses during a call; only the mute button mutes", async (t) => {
   const app = await setup(t, { platformInfo: { android: true, soapy: false } });
   const listening = [];
   let route = { noisy: 0, focus: "held", toggles: 0 };
@@ -2811,12 +2811,17 @@ test("Android mutes when headphones are unplugged and pauses during a call", asy
   assert.equal(app.playback.length, played);
   assert.equal(app.$("listen").checked, true);
   assert.equal(app.$("audio-state").textContent, "通話中のため一時的に消音しています");
-  // Headphones unplugged: "listen" turns off with the reason shown.
-  route = { ...route, focus: "held", noisy: 1 };
+  // The call ends; another app taking the audio (or an older bridge's
+  // headphone and media button counters) does not mute.
+  route = { focus: "lost", noisy: 1, toggles: 1 };
   app.setSnapshot(frame(2));
   await app.poll();
+  assert.equal(app.$("listen").checked, true);
+  assert.ok(app.playback.length > played);
+  assert.equal(listening.at(-1), true);
+  // The mute button does.
+  await app.click("mute-toggle");
   assert.equal(app.$("listen").checked, false);
-  assert.equal(app.$("audio-state").textContent, "イヤホンの接続が切れたため消音しました");
   assert.equal(listening.at(-1), false);
 });
 
@@ -2865,16 +2870,15 @@ test("Android keeps live audio playing while a saved recording plays, then takes
   app.setSnapshot(frame(3));
   await app.poll();
   assert.equal(app.$("listen").checked, true);
-  // Later, another app taking the audio still mutes.
+  // Later, another app taking the audio does not mute either.
   now += 5000;
   route = { ...route, focus: "lost" };
   app.setSnapshot(frame(4));
   await app.poll();
-  assert.equal(app.$("listen").checked, false);
-  assert.equal(app.$("audio-state").textContent, "ほかのアプリが音声を使い始めたため消音しました");
+  assert.equal(app.$("listen").checked, true);
 });
 
-test("Android mutes when another app pauses a recording playing in the background", async (t) => {
+test("Android leaves the audio to another app that pauses a recording in the background, without muting", async (t) => {
   const app = await setup(t, { platformInfo: { android: true, soapy: false } });
   const reclaimed = [];
   app.w.JrAndroid = {
@@ -2891,5 +2895,5 @@ test("Android mutes when another app pauses a recording playing in the backgroun
   Object.defineProperty(app.w.document, "visibilityState", { value: "hidden", configurable: true });
   player.dispatchEvent(new app.w.Event("pause"));
   assert.equal(reclaimed.length, 0);
-  assert.equal(app.$("listen").checked, false);
+  assert.equal(app.$("listen").checked, true);
 });
