@@ -508,7 +508,7 @@ mod tests {
         let catalog = parse(&configuration().to_string()).unwrap();
         assert_eq!(
             catalog.iter().map(|p| p.routes.len()).collect::<Vec<_>>(),
-            [112, 2, 19]
+            [113, 2, 19]
         );
         let east = &catalog[0];
         let kofu = east

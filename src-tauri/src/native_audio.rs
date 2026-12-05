@@ -142,33 +142,77 @@ pub struct Resampler {
     base: usize,
     phase: u64,
     history: Vec<f32>,
+    kernels: Vec<[f32; TAPS]>,
     passthrough: bool,
 }
 
-/// Kernel half-width in input samples (1 ms of latency at 8 kHz).
-const HALF: usize = 8;
-/// Low-pass cutoff relative to the input Nyquist frequency (3.6 kHz).
-const CUTOFF: f64 = 0.9;
+/// 64-tap Blackman-windowed sinc, with four milliseconds of lookahead at 8 kHz.
+const HALF: usize = 32;
+const TAPS: usize = HALF * 2;
+const PHASES: usize = 1024;
 
-fn kernel(x: f64) -> f64 {
-    if x.abs() >= HALF as f64 {
-        return 0.0;
+fn kernels(input: u32, output: u32) -> Vec<[f32; TAPS]> {
+    let cutoff = 0.92 * (output as f64 / input as f64).min(1.0);
+    (0..=PHASES)
+        .map(|p| {
+            let fraction = p as f64 / PHASES as f64;
+            let mut taps: [f64; TAPS] = std::array::from_fn(|k| {
+                let x = fraction + HALF as f64 - 1.0 - k as f64;
+                if x.abs() >= HALF as f64 {
+                    return 0.0;
+                }
+                let t = std::f64::consts::PI * cutoff * x;
+                let sinc = if t == 0.0 { 1.0 } else { t.sin() / t };
+                let angle = std::f64::consts::PI * x / HALF as f64;
+                let window = 0.42 + 0.5 * angle.cos() + 0.08 * (2.0 * angle).cos();
+                cutoff * sinc * window
+            });
+            let dc = taps.iter().sum::<f64>();
+            taps.iter_mut().for_each(|v| *v /= dc);
+            taps.map(|v| v as f32)
+        })
+        .collect()
+}
+
+fn resample_dot(samples: &[f32], taps: &[f32; TAPS]) -> f32 {
+    debug_assert_eq!(samples.len(), TAPS);
+    #[cfg(target_arch = "aarch64")]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: 64 samples and coefficients, all 4-wide loads in bounds.
+        unsafe {
+            let mut sum = vdupq_n_f32(0.0);
+            for i in (0..TAPS).step_by(4) {
+                sum = vfmaq_f32(
+                    sum,
+                    vld1q_f32(samples.as_ptr().add(i)),
+                    vld1q_f32(taps.as_ptr().add(i)),
+                );
+            }
+            vaddvq_f32(sum)
+        }
     }
-    let t = std::f64::consts::PI * CUTOFF * x;
-    let sinc = if t == 0.0 { 1.0 } else { t.sin() / t };
-    let window = 0.5 + 0.5 * (std::f64::consts::PI * x / HALF as f64).cos();
-    CUTOFF * sinc * window
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        samples.iter().zip(taps).map(|(s, t)| s * t).sum()
+    }
 }
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 impl Resampler {
     pub fn new(input: u32, output: u32) -> Self {
+        assert!(input > 0 && output > 0);
         let mut r = Self {
             input: input as u64,
             output: output as u64,
             base: 0,
             phase: 0,
             history: Vec::new(),
+            kernels: if input == output {
+                Vec::new()
+            } else {
+                kernels(input, output)
+            },
             passthrough: input == output,
         };
         r.reset();
@@ -196,11 +240,12 @@ impl Resampler {
         let mut out =
             Vec::with_capacity(input.len() * self.output as usize / self.input as usize + 2);
         while self.base + HALF < self.history.len() {
-            let fraction = self.phase as f64 / self.output as f64;
-            let mut sum = 0.0;
-            for k in self.base + 1 - HALF..=self.base + HALF {
-                sum += self.history[k] as f64 * kernel(fraction + (self.base as f64 - k as f64));
-            }
+            let p = (self.phase * PHASES as u64 + self.output / 2) / self.output;
+            let first = self.base + 1 - HALF;
+            let sum = resample_dot(
+                &self.history[first..first + TAPS],
+                &self.kernels[p as usize],
+            );
             out.push(sum.round().clamp(-32768.0, 32767.0) as i16);
             self.phase += self.input;
             self.base += (self.phase / self.output) as usize;
@@ -226,43 +271,60 @@ impl Resampler {
 
 /// Automatic level control for live playback: quiet speakers (a driver far
 /// from the microphone) are raised toward a common loudness, loud ones are
-/// left alone, and silence or background hiss is never amplified. Mirrors
-/// `Leveler` in ui/audio.mjs (the Web Audio path). Radio transmissions are
-/// short and each may be another speaker, so speech after a pause is measured
-/// afresh from unity gain instead of inheriting the last speaker's gain.
+/// left alone, and what is well below the speaker (hiss, noise and voices in
+/// the background between words) is turned down instead of being raised with
+/// the speech. Mirrors `Leveler` in ui/audio.mjs (the Web Audio path). The
+/// speaker's level follows loud speech at once but falls only slowly, so the
+/// gain holds through a sentence rather than rising in every gap. Radio
+/// transmissions are short and each may be another speaker, so speech after a
+/// pause is measured afresh from unity gain.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub mod leveler {
     /// Analysis block: 20 ms at 8 kHz.
     const BLOCK: usize = 160;
-    /// Target speech loudness (RMS, full scale = 1.0), about −18 dBFS.
-    const TARGET: f32 = 0.125;
-    /// Below this the block is silence or hiss (about −50 dBFS): no boost.
-    const GATE: f32 = 0.003;
-    /// At most +18 dB; loud speech may be lowered to half.
-    const MAX_GAIN: f32 = 8.0;
+    /// The speaker's (peak) level after leveling, about −14 dBFS.
+    const TARGET: f32 = 0.2;
+    /// Below this the block is silence, hiss or the synthesis's murmur
+    /// between words (about −40 dBFS).
+    const GATE: f32 = 0.01;
+    /// At most +9 dB, so a distant speaker comes up without the codec's
+    /// artefacts in their speech becoming loud; loud speech may be halved.
+    const MAX_GAIN: f32 = 2.8;
     const MIN_GAIN: f32 = 0.5;
     /// Per block: follow louder speech, and turn down.
     const RISE: f32 = 0.5;
-    /// Per block: follow quieter speech.
-    const FALL: f32 = 0.15;
-    /// Per voiced block: turn up.
+    /// Per block: follow quieter speech (about 0.7 s).
+    const RELEASE: f32 = 0.03;
+    /// Per block: follow what is below the speaker, very slowly.
+    const DRIFT: f32 = 0.004;
+    /// Per speech block: turn up.
     const UP: f32 = 0.25;
+    /// Within 10 dB of the speaker's level: speech.
+    const SPEECH: f32 = 0.316;
+    /// More than 16 dB below the speaker: turned down…
+    const EXPAND: f32 = 0.15;
+    /// …by at most 12 dB,
+    const DEPTH: f32 = 0.25;
+    /// over about 80 ms, and back up at once.
+    const CLOSE: f32 = 0.25;
     /// 0.6 s without speech: the next speech is a new transmission.
     const PAUSE_BLOCKS: u32 = 30;
     /// It is measured quickly for its first 200 ms.
     const FRESH_BLOCKS: u32 = 10;
 
     pub struct Leveler {
-        envelope: f32,
+        level: f32,
         gain: f32,
+        expand: f32,
         quiet: u32,
         fresh: u32,
     }
     impl Default for Leveler {
         fn default() -> Self {
             Self {
-                envelope: TARGET,
+                level: TARGET,
                 gain: 1.0,
+                expand: 1.0,
                 quiet: PAUSE_BLOCKS,
                 fresh: 0,
             }
@@ -286,23 +348,29 @@ pub mod leveler {
                         // The gain changes in silence, so no click.
                         self.fresh = FRESH_BLOCKS;
                         self.gain = 1.0;
-                        self.envelope = TARGET;
+                        self.expand = 1.0;
+                        self.level = rms;
                     }
                     self.quiet = 0;
-                    let rate = if rms > self.envelope || self.fresh > 0 {
-                        RISE
-                    } else {
-                        FALL
-                    };
-                    self.envelope += (rms - self.envelope) * rate;
                 } else {
                     self.quiet = self.quiet.saturating_add(1);
                 }
-                let wanted = (TARGET / self.envelope.max(GATE)).clamp(MIN_GAIN, MAX_GAIN);
-                // Turn down fast, turn up quickly but only while someone speaks.
+                let speech = voiced && (self.fresh > 0 || rms > self.level * SPEECH);
+                if voiced {
+                    let rate = if rms > self.level || self.fresh > 0 {
+                        RISE
+                    } else if speech {
+                        RELEASE
+                    } else {
+                        DRIFT
+                    };
+                    self.level += (rms - self.level) * rate;
+                }
+                let wanted = (TARGET / self.level.max(GATE)).clamp(MIN_GAIN, MAX_GAIN);
+                // Turn down fast, turn up only while the speaker speaks.
                 let next = if wanted < self.gain {
                     self.gain + (wanted - self.gain) * RISE
-                } else if voiced {
+                } else if speech {
                     let up = if self.fresh > 0 { RISE } else { UP };
                     self.gain + (wanted - self.gain) * up
                 } else {
@@ -311,20 +379,65 @@ pub mod leveler {
                 if voiced && self.fresh > 0 {
                     self.fresh -= 1;
                 }
-                let step = (next - self.gain) / block.len() as f32;
+                // Downward expander relative to the speaker.
+                let open = (rms / (self.level * EXPAND)).clamp(DEPTH, 1.0);
+                let expand = if open > self.expand {
+                    open
+                } else {
+                    self.expand + (open - self.expand) * CLOSE
+                };
+                let n = block.len() as f32;
+                let step = (next - self.gain) / n;
+                let expand_step = (expand - self.expand) / n;
                 for (i, s) in block.iter_mut().enumerate() {
-                    let g = self.gain + step * (i + 1) as f32;
+                    let k = (i + 1) as f32;
+                    let g = (self.gain + step * k) * (self.expand + expand_step * k);
                     *s = soft_limit(*s as f32 * g);
                 }
                 self.gain = next;
+                self.expand = expand;
             }
         }
     }
     /// Transparent at normal levels, approaches full scale smoothly.
     fn soft_limit(x: f32) -> i16 {
-        let y = x / 32767.0;
-        let limited = y / (1.0 + y.powi(4)).powf(0.25);
-        (limited * 32767.0).round().clamp(-32768.0, 32767.0) as i16
+        let a = x.abs();
+        let knee = 24576.0;
+        let room = 8190.0;
+        let limited = if a <= knee {
+            a
+        } else {
+            let excess = a - knee;
+            knee + room * excess / (room + excess)
+        };
+        (limited.copysign(x)).round() as i16
+    }
+}
+
+/// Playback-only DC rejection and gentle speech-presence emphasis. No
+/// synthesized high frequencies; decoded/recorded PCM does not pass here.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[derive(Default)]
+struct SpeechFilter {
+    x: f32,
+    dc: f32,
+    low: f32,
+    high: f32,
+}
+
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+impl SpeechFilter {
+    fn process(&mut self, pcm: &mut [i16]) {
+        for s in pcm {
+            let x = *s as f32;
+            // First-order high-pass near 90 Hz, then a broad presence band.
+            self.dc = x - self.x + 0.932 * self.dc;
+            self.x = x;
+            self.low += 0.51 * (self.dc - self.low);
+            self.high += 0.89 * (self.dc - self.high);
+            let y = 0.86 * (self.dc + 0.35 * (self.high - self.low));
+            *s = y.round().clamp(-32768.0, 32767.0) as i16;
+        }
     }
 }
 
@@ -343,6 +456,10 @@ pub mod playout {
     /// Added after each underrun in the middle of a call, up to `MAX`.
     pub const STEP: usize = 300 * MS;
     pub const MAX: usize = 1600 * MS;
+    /// After this long without an underrun, the buffer gives back one `STEP`
+    /// (down to `START`): a stretch of bad reception must not leave the
+    /// latency raised for the rest of the session.
+    pub const SHRINK_AFTER: Duration = Duration::from_secs(60);
     /// Start anyway once input has paused this long: the end of a short
     /// call. Longer than the gap between RTL-TCP bursts (~0.5 s), so a burst
     /// gap does not start playback before the buffer target is reached.
@@ -377,6 +494,8 @@ pub mod playout {
         dry_at: Option<Instant>,
         /// The PCM waiting to start follows a quiet second (may be noise).
         isolated: bool,
+        /// When the target last grew or shrank.
+        resized_at: Option<Instant>,
         pub underruns: u32,
     }
     impl Default for Playout {
@@ -389,6 +508,7 @@ pub mod playout {
                 last_active: None,
                 dry_at: None,
                 isolated: false,
+                resized_at: None,
                 underruns: 0,
             }
         }
@@ -408,6 +528,7 @@ pub mod playout {
                     // Starved in the middle of a call: buffer more next time.
                     self.underruns += 1;
                     self.target = (self.target + STEP).min(MAX);
+                    self.resized_at = Some(now);
                 }
             }
             if before == 0 && !self.playing {
@@ -429,6 +550,14 @@ pub mod playout {
         pub fn step(&mut self, now: Instant, queued: i64, low_water: i64) -> Step {
             if self.playing || queued > 0 {
                 self.last_active = Some(now);
+            }
+            if self.target > START
+                && self
+                    .resized_at
+                    .is_some_and(|t| now.duration_since(t) >= SHRINK_AFTER)
+            {
+                self.target = (self.target - STEP).max(START);
+                self.resized_at = Some(now);
             }
             let paused = self
                 .last_audio
@@ -502,7 +631,9 @@ mod android {
             .and_then(|b| {
                 b.direction(AudioDirection::Output)
                     .sharing_mode(AudioSharingMode::Shared)
-                    .performance_mode(AudioPerformanceMode::None)
+                    // The playout buffers 400 ms or more anyway: let the
+                    // device batch its work to save battery.
+                    .performance_mode(AudioPerformanceMode::PowerSaving)
                     .channel_count(1)
                     .format(AudioFormat::PCM_I16)
                     .buffer_capacity_in_frames(DEVICE_CAPACITY)
@@ -565,6 +696,9 @@ mod android {
         let mut output: Option<Output> = None;
         let mut playout = Playout::default();
         let mut leveler = super::leveler::Leveler::default();
+        let mut speech = super::SpeechFilter::default();
+        let mut previous_channel = None;
+        let mut last_audio: Option<Instant> = None;
         let mut listening = false;
         let mut idle_since: Option<Instant> = None;
         // Device progress, to notice a stream that has not started playing.
@@ -573,23 +707,23 @@ mod android {
             let current = settings.lock().map(|s| s.clone()).unwrap_or_default();
             // Drain the queue unless Web Audio owns it, so unheard PCM never
             // piles up and replays later.
-            let audio = if current.inactive {
-                Vec::new()
+            let (channel, audio) = if current.inactive {
+                (None, Vec::new())
             } else {
-                match receiver.0.lock() {
-                    Ok(guard) => guard
-                        .as_ref()
-                        .map(|s| {
-                            s.take_monitor_audio(current.selected.as_deref(), current.automatic)
-                        })
-                        .unwrap_or_default(),
-                    Err(_) => Vec::new(),
-                }
+                receiver
+                    .current()
+                    .map(|s| {
+                        s.take_monitor_audio_chosen(current.selected.as_deref(), current.automatic)
+                    })
+                    .unwrap_or_default()
             };
             let now_listening = current.enabled && !current.inactive;
             if listening && !now_listening {
                 // Muted or switched to Web Audio: stop at once.
                 playout.clear();
+                speech = super::SpeechFilter::default();
+                leveler = super::leveler::Leveler::default();
+                last_audio = None;
                 if let Some(o) = output.as_mut() {
                     o.resampler.reset();
                 }
@@ -597,8 +731,17 @@ mod android {
             listening = now_listening;
             let now = Instant::now();
             if listening && !audio.is_empty() {
+                if previous_channel != channel
+                    || last_audio.is_some_and(|t| now.duration_since(t) > Duration::from_secs(1))
+                {
+                    speech = super::SpeechFilter::default();
+                    leveler = super::leveler::Leveler::default();
+                }
+                previous_channel = channel;
+                last_audio = Some(now);
                 let gain = current.volume.clamp(0.0, 1.0);
                 let mut pcm: Vec<i16> = audio.iter().flat_map(|f| f.pcm.iter().copied()).collect();
+                speech.process(&mut pcm);
                 if current.level {
                     leveler.process(&mut pcm);
                 }
@@ -639,7 +782,7 @@ mod android {
                 }
                 Step::Idle => {
                     if let Some(o) = output.as_mut() {
-                        // The talk spurt ended: play the resampler's last 1 ms.
+                        // The talk spurt ended: play the resampler's remaining tail.
                         if o.resampler.has_tail() {
                             let tail = o.resampler.flush();
                             if write(&o.stream, &tail).is_err() {
@@ -733,6 +876,51 @@ mod tests {
     }
 
     #[test]
+    fn resampler_has_unity_dc_gain_and_suppresses_downsampling_aliases() {
+        let mut up = Resampler::new(8000, 48_000);
+        let out = up.process(&[1000; 1000]);
+        assert!(out[400..out.len() - 400]
+            .iter()
+            .all(|&x| (x - 1000).abs() <= 1));
+        let mut down = Resampler::new(48_000, 8000);
+        let out = down.process(&tone(10_000.0, 48_000.0, 4800));
+        assert!(out[100..out.len() - 100].iter().all(|&x| x.abs() < 250));
+    }
+
+    #[test]
+    fn resampler_dot_matches_the_plain_sum() {
+        // On AArch64 this is the NEON path (run by the arm64 CI job); four
+        // lanes sum in another order, so equal to float rounding.
+        let samples: [f32; TAPS] = std::array::from_fn(|i| ((i * 37 % 64) as f32 - 31.5) * 517.0);
+        let kernels = kernels(8000, 48_000);
+        for taps in [&kernels[0], &kernels[PHASES / 3], &kernels[PHASES]] {
+            let plain: f64 = samples
+                .iter()
+                .zip(taps)
+                .map(|(&s, &t)| s as f64 * t as f64)
+                .sum();
+            let fast = resample_dot(&samples, taps) as f64;
+            assert!(
+                (fast - plain).abs() <= 1e-3 * plain.abs().max(1.0),
+                "{fast} vs {plain}"
+            );
+        }
+    }
+
+    #[test]
+    fn speech_filter_rejects_dc_and_is_chunk_invariant() {
+        let mut whole = [1000; 320];
+        let mut chunked = whole;
+        SpeechFilter::default().process(&mut whole);
+        let mut f = SpeechFilter::default();
+        for chunk in chunked.chunks_mut(47) {
+            f.process(chunk);
+        }
+        assert_eq!(whole, chunked);
+        assert!(whole[300..].iter().all(|&x| x.abs() <= 1));
+    }
+
+    #[test]
     fn equal_rates_pass_through() {
         let input = tone(440.0, 8000.0, 100);
         let mut r = Resampler::new(8000, 8000);
@@ -798,6 +986,23 @@ mod tests {
     }
 
     #[test]
+    fn a_grown_buffer_shrinks_back_after_a_quiet_minute() {
+        let mut arrivals = Vec::new();
+        for k in 0..33u64 {
+            let late = if k % 3 == 2 { 500 } else { 0 };
+            arrivals.push((k * 600 + late, 4800));
+        }
+        let mut p = playout::Playout::default();
+        simulate(&mut p, &arrivals, 25_000);
+        let grown = p.target_ms();
+        assert!(grown > 400);
+        // Three minutes of steady delivery: one step back per minute.
+        let steady: Vec<(u64, usize)> = (0..300u64).map(|k| (30_000 + k * 600, 4800)).collect();
+        simulate(&mut p, &steady, 215_000);
+        assert_eq!(p.target_ms(), 400, "grown to {grown} ms");
+    }
+
+    #[test]
     fn isolated_noise_is_dropped_but_a_tail_after_speech_is_played() {
         // 80 ms alone after silence: a falsely accepted noise frame.
         let mut p = playout::Playout::default();
@@ -828,7 +1033,7 @@ mod tests {
         let mut l = leveler::Leveler::default();
         l.process(&mut quiet);
         let tail = &quiet[12_000..];
-        assert!(rms(tail) > 0.03 * 0.707 * 3.0, "{}", rms(tail));
+        assert!(rms(tail) > 0.03 * 0.707 * 2.5, "{}", rms(tail));
         let mut loud = tone_at(0.95, 16_000);
         let mut l = leveler::Leveler::default();
         l.process(&mut loud);
@@ -840,14 +1045,14 @@ mod tests {
     fn leveler_raises_a_quiet_transmission_within_a_quarter_second() {
         let mut quiet = tone_at(0.02, 8_000);
         leveler::Leveler::default().process(&mut quiet);
-        assert!(rms(&quiet[2_000..4_000]) > rms(&tone_at(0.02, 2_000)) * 4.0);
+        assert!(rms(&quiet[2_000..4_000]) > rms(&tone_at(0.02, 2_000)) * 2.5);
     }
 
     #[test]
     fn leveler_measures_each_transmission_afresh_after_a_pause() {
         let mut l = leveler::Leveler::default();
         l.process(&mut tone_at(0.02, 16_000));
-        assert!(l.gain() > 4.0);
+        assert!(l.gain() > 2.5);
         l.process(&mut vec![0; 8_000]);
         let loud = tone_at(0.5, 800);
         let mut out = loud.clone();
@@ -863,13 +1068,31 @@ mod tests {
         let mut l = leveler::Leveler::default();
         l.process(&mut hiss);
         assert_eq!(l.gain(), 1.0);
-        assert_eq!(hiss, before);
+        assert!(rms(&hiss) <= rms(&before));
         // After quiet speech raised the gain, a pause keeps it (no pumping).
         let mut l = leveler::Leveler::default();
         l.process(&mut tone_at(0.03, 8_000));
         let raised = l.gain();
         l.process(&mut vec![0; 8_000]);
         assert!((l.gain() - raised).abs() < raised * 0.01);
+    }
+
+    #[test]
+    fn leveler_turns_down_the_background_between_words() {
+        // A speaker, then 0.4 s of noise 20 dB below them (above the gate):
+        // the noise must not be raised toward the target, and is turned down.
+        let mut l = leveler::Leveler::default();
+        l.process(&mut tone_at(0.2, 8_000));
+        let held = l.gain();
+        let background = tone_at(0.02, 3_200);
+        let mut out = background.clone();
+        l.process(&mut out);
+        assert!((l.gain() - held).abs() < held * 0.05, "{} {held}", l.gain());
+        assert!(rms(&out[1_600..]) < rms(&background[1_600..]));
+        // Speech again plays at the speaker's gain at once.
+        let mut again = tone_at(0.2, 800);
+        l.process(&mut again);
+        assert!(rms(&again[160..]) > rms(&tone_at(0.2, 640)) * held * 0.9);
     }
 
     #[test]

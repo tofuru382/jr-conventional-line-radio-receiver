@@ -6,10 +6,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.hardware.usb.UsbManager
 import android.graphics.Color
-import android.net.Uri
 import android.os.Build
 import android.os.Bundle
-import android.provider.Settings
 import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.WebView
@@ -40,10 +38,9 @@ class MainActivity : TauriActivity() {
       navigationBarStyle = SystemBarStyle.dark(background),
     )
     super.onCreate(savedInstanceState)
-    UsbDongle.persist(this)
-    // Read before reception can start again in this process.
-    lastKill = ReceiverService.lastKill(this)
-    if (lastKill.isNotEmpty()) UsbDongle.note("Android: 前回の受信は途中でアプリごと止められていました")
+    // Left by versions that kept a connection log and noted killed runs.
+    for (name in listOf("android-connection.log", "android-connection.prev.log")) java.io.File(filesDir, name).delete()
+    getSharedPreferences("background", MODE_PRIVATE).edit().clear().apply()
     UsbDongle.watch(this)
     window.decorView.setBackgroundColor(background)
     // Android 15+ always draws apps edge to edge. Keep the WebView clear of the
@@ -76,18 +73,6 @@ class MainActivity : TauriActivity() {
     }
   }
 
-  private var lastKill = ""
-
-  override fun onStart() {
-    super.onStart()
-    UsbDongle.note("Android: アプリを表示しました")
-  }
-
-  override fun onStop() {
-    UsbDongle.note("Android: アプリがバックグラウンドになりました")
-    super.onStop()
-  }
-
   @SuppressLint("JavascriptInterface")
   override fun onWebViewCreate(webView: WebView) {
     // Only the app's own bundled page is ever loaded in this WebView.
@@ -118,6 +103,37 @@ class MainActivity : TauriActivity() {
     @JavascriptInterface
     fun requestUsb(): String = UsbDongle.request(this@MainActivity, user = true)
 
+    /** Reception did not start after [requestUsb]: let go of the dongle. */
+    @JavascriptInterface
+    fun releaseUsb() = UsbDongle.close()
+
+    /** "Listen" turned on or off while receiving: audio focus, media session. */
+    @JavascriptInterface
+    fun setListening(on: Boolean) {
+      runOnUiThread { AudioRoute.setListening(this@MainActivity, on) }
+    }
+
+    /** The page's recording player stopped: take the audio focus back (see [AudioRoute.reclaim]). */
+    @JavascriptInterface
+    fun reclaimAudioFocus() {
+      runOnUiThread { AudioRoute.reclaim(this@MainActivity) }
+    }
+
+    /** The audio focus, so a phone call pauses the live audio (see [AudioRoute.state]). */
+    @JavascriptInterface fun audioRoute(): String = AudioRoute.state()
+
+    /**
+     * A finished recording folder: index its files so music and file apps
+     * show them at once (files written by path are not in MediaStore yet).
+     */
+    @JavascriptInterface
+    fun scanRecordings(path: String) {
+      val files =
+        java.io.File(path).listFiles()?.filter { it.isFile }?.map { it.absolutePath }?.toTypedArray()
+          ?: return
+      if (files.isNotEmpty()) android.media.MediaScannerConnection.scanFile(this@MainActivity, files, null, null)
+    }
+
     /** The notification's band map layout (see [NativeBand.layout]). */
     @JavascriptInterface
     fun setBandLayout(json: String) {
@@ -126,54 +142,6 @@ class MainActivity : TauriActivity() {
 
     /** Whether the phone sees the dongle on USB right now. */
     @JavascriptInterface fun usbAttached(): Boolean = UsbDongle.find(this@MainActivity) != null
-
-    /** What the phone saw of the dongle, for a lost-dongle error's diagnosis. */
-    @JavascriptInterface fun usbDiagnosis(): String = UsbDongle.diagnosis(this@MainActivity)
-
-    /** Android-side connection notes, one "<unix ms>\t<text>" per line. */
-    @JavascriptInterface fun usbLog(): String = UsbDongle.notes()
-
-    /** The previous run's Android notes (it may have been killed). */
-    @JavascriptInterface fun usbLogPrevious(): String = UsbDongle.previousNotes(this@MainActivity)
-
-    /** "<start ms>\t<last sign of life ms>" when the previous run was killed while receiving. */
-    @JavascriptInterface fun lastKill(): String = this@MainActivity.lastKill
-
-    @JavascriptInterface fun manufacturer(): String = Build.MANUFACTURER ?: ""
-
-    /** Whether Android may stop the app in the background to save battery. */
-    @JavascriptInterface
-    fun batteryRestricted(): Boolean = ReceiverService.batteryRestricted(this@MainActivity)
-
-    /** Asks to exempt the app from battery optimisation (system dialog). */
-    @JavascriptInterface
-    fun requestBatteryExemption() {
-      runOnUiThread {
-        val ask =
-          Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
-        try {
-          startActivity(ask)
-        } catch (e: Exception) {
-          openSettings(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-        }
-      }
-    }
-
-    /** The app's page in the system settings (battery, autostart on some phones). */
-    @JavascriptInterface
-    fun openAppSettings() {
-      runOnUiThread {
-        openSettings(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
-      }
-    }
-  }
-
-  private fun openSettings(intent: Intent) {
-    try {
-      startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-    } catch (e: Exception) {
-      UsbDongle.note("Android: 設定画面を開けませんでした（${intent.action}）")
-    }
   }
 
   private fun requestNotificationPermission() {
