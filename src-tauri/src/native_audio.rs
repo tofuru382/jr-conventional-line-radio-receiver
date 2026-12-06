@@ -86,20 +86,22 @@ impl NativeMonitor {
             self.started.get_or_init(move || {
                 std::thread::Builder::new()
                     .name("monitor-audio".into())
-                    .spawn(move || loop {
-                        // An audio-driver panic must not silence the app for
-                        // the rest of the process; restart the player instead.
-                        let (settings, test, stats, receiver) = (
-                            settings.clone(),
-                            test.clone(),
-                            stats.clone(),
-                            receiver.clone(),
-                        );
-                        let run = std::panic::AssertUnwindSafe(move || {
-                            android::run(settings, test, stats, receiver)
-                        });
-                        let _ = std::panic::catch_unwind(run);
-                        std::thread::sleep(std::time::Duration::from_secs(1));
+                    .spawn(move || {
+                        loop {
+                            // An audio-driver panic must not silence the app for
+                            // the rest of the process; restart the player instead.
+                            let (settings, test, stats, receiver) = (
+                                settings.clone(),
+                                test.clone(),
+                                stats.clone(),
+                                receiver.clone(),
+                            );
+                            let run = std::panic::AssertUnwindSafe(move || {
+                                android::run(settings, test, stats, receiver)
+                            });
+                            let _ = std::panic::catch_unwind(run);
+                            std::thread::sleep(std::time::Duration::from_secs(1));
+                        }
                     })
                     .expect("Unable to start the audio monitor thread");
             });
@@ -270,20 +272,24 @@ impl Resampler {
 }
 
 /// Automatic level control for live playback: quiet speakers (a driver far
-/// from the microphone) are raised toward a common loudness, loud ones are
-/// left alone, and what is well below the speaker (hiss, noise and voices in
-/// the background between words) is turned down instead of being raised with
-/// the speech. Mirrors `Leveler` in ui/audio.mjs (the Web Audio path). The
-/// speaker's level follows loud speech at once but falls only slowly, so the
-/// gain holds through a sentence rather than rising in every gap. Radio
-/// transmissions are short and each may be another speaker, so speech after a
-/// pause is measured afresh from unity gain.
+/// from the microphone) are raised toward a common loudness and loud ones are
+/// left alone. Mirrors `Leveler` in ui/audio.mjs (the Web Audio path). The
+/// speaker's level is that of their louder speech over the last 1.5 s (the
+/// loudest fifth, so a short click or burst does not count): the gain holds
+/// through a sentence instead of rising in every gap, and follows a new,
+/// quieter speaker within 1.5 s. Only what stays well below the speaker for
+/// more than 160 ms (background between phrases, not quiet syllables) is
+/// turned down, by at most 6 dB. Radio transmissions are short and each may
+/// be another speaker, so speech after a pause is measured afresh from unity
+/// gain.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub mod leveler {
+    use std::collections::VecDeque;
+
     /// Analysis block: 20 ms at 8 kHz.
     const BLOCK: usize = 160;
-    /// The speaker's (peak) level after leveling, about −14 dBFS.
-    const TARGET: f32 = 0.2;
+    /// The speaker's level after leveling, about −15 dBFS.
+    const TARGET: f32 = 0.17;
     /// Below this the block is silence, hiss or the synthesis's murmur
     /// between words (about −40 dBFS).
     const GATE: f32 = 0.01;
@@ -291,40 +297,46 @@ pub mod leveler {
     /// artefacts in their speech becoming loud; loud speech may be halved.
     const MAX_GAIN: f32 = 2.8;
     const MIN_GAIN: f32 = 0.5;
-    /// Per block: follow louder speech, and turn down.
+    /// Per block: turn down, and turn up at the start of speech.
     const RISE: f32 = 0.5;
-    /// Per block: follow quieter speech (about 0.7 s).
-    const RELEASE: f32 = 0.03;
-    /// Per block: follow what is below the speaker, very slowly.
-    const DRIFT: f32 = 0.004;
     /// Per speech block: turn up.
     const UP: f32 = 0.25;
+    /// The speaker's level: the last 1.5 s…
+    const WINDOW_BLOCKS: usize = 75;
+    /// …the loudest fifth of its speech blocks (at least 3).
+    const LOUDEST: f32 = 0.2;
     /// Within 10 dB of the speaker's level: speech.
     const SPEECH: f32 = 0.316;
-    /// More than 16 dB below the speaker: turned down…
-    const EXPAND: f32 = 0.15;
-    /// …by at most 12 dB,
-    const DEPTH: f32 = 0.25;
-    /// over about 80 ms, and back up at once.
-    const CLOSE: f32 = 0.25;
+    /// 20 dB below the speaker…
+    const EXPAND: f32 = 0.1;
+    /// …for more than 160 ms: background,
+    const HOLD_BLOCKS: u32 = 8;
+    /// turned down by at most 6 dB,
+    const DEPTH: f32 = 0.5;
+    /// over about 130 ms, and back up at once.
+    const CLOSE: f32 = 0.15;
     /// 0.6 s without speech: the next speech is a new transmission.
     const PAUSE_BLOCKS: u32 = 30;
     /// It is measured quickly for its first 200 ms.
     const FRESH_BLOCKS: u32 = 10;
 
     pub struct Leveler {
+        recent: VecDeque<f32>,
         level: f32,
         gain: f32,
         expand: f32,
+        below: u32,
         quiet: u32,
         fresh: u32,
     }
     impl Default for Leveler {
         fn default() -> Self {
             Self {
+                recent: VecDeque::with_capacity(WINDOW_BLOCKS + 1),
                 level: TARGET,
                 gain: 1.0,
                 expand: 1.0,
+                below: 0,
                 quiet: PAUSE_BLOCKS,
                 fresh: 0,
             }
@@ -349,23 +361,25 @@ pub mod leveler {
                         self.fresh = FRESH_BLOCKS;
                         self.gain = 1.0;
                         self.expand = 1.0;
-                        self.level = rms;
+                        self.below = 0;
+                        self.recent.clear();
                     }
                     self.quiet = 0;
                 } else {
                     self.quiet = self.quiet.saturating_add(1);
                 }
-                let speech = voiced && (self.fresh > 0 || rms > self.level * SPEECH);
-                if voiced {
-                    let rate = if rms > self.level || self.fresh > 0 {
-                        RISE
-                    } else if speech {
-                        RELEASE
-                    } else {
-                        DRIFT
-                    };
-                    self.level += (rms - self.level) * rate;
+                self.recent.push_back(if voiced { rms } else { 0.0 });
+                if self.recent.len() > WINDOW_BLOCKS {
+                    self.recent.pop_front();
                 }
+                let mut speaking: Vec<f32> =
+                    self.recent.iter().copied().filter(|&v| v > 0.0).collect();
+                if !speaking.is_empty() {
+                    speaking.sort_unstable_by(|a, b| b.total_cmp(a));
+                    let k = ((speaking.len() as f32 * LOUDEST).ceil() as usize).max(3);
+                    self.level = speaking[k.min(speaking.len()) - 1];
+                }
+                let speech = voiced && (self.fresh > 0 || rms > self.level * SPEECH);
                 let wanted = (TARGET / self.level.max(GATE)).clamp(MIN_GAIN, MAX_GAIN);
                 // Turn down fast, turn up only while the speaker speaks.
                 let next = if wanted < self.gain {
@@ -379,8 +393,15 @@ pub mod leveler {
                 if voiced && self.fresh > 0 {
                     self.fresh -= 1;
                 }
-                // Downward expander relative to the speaker.
-                let open = (rms / (self.level * EXPAND)).clamp(DEPTH, 1.0);
+                // Background: well below the speaker for a while, within a
+                // transmission.
+                let low = rms < self.level * EXPAND && self.quiet < PAUSE_BLOCKS;
+                self.below = if low { self.below + 1 } else { 0 };
+                let open = if self.below > HOLD_BLOCKS {
+                    (rms / (self.level * EXPAND)).clamp(DEPTH, 1.0)
+                } else {
+                    1.0
+                };
                 let expand = if open > self.expand {
                     open
                 } else {
@@ -1078,17 +1099,35 @@ mod tests {
     }
 
     #[test]
+    fn leveler_never_buries_a_quieter_speaker_who_follows_a_loud_one() {
+        let mut l = leveler::Leveler::default();
+        l.process(&mut tone_at(0.4, 16_000));
+        let held = l.gain();
+        // 18 dB quieter, straight after: it keeps the loud speaker's gain
+        // (not turned down further), and within 1.5 s is raised.
+        let quiet = tone_at(0.05, 24_000);
+        let mut out = quiet.clone();
+        l.process(&mut out);
+        for at in (0..out.len() - 1_600).step_by(1_600) {
+            let (o, q) = (&out[at..at + 1_600], &quiet[at..at + 1_600]);
+            assert!(rms(o) >= rms(q) * held * 0.95, "at {at}");
+        }
+        assert!(rms(&out[16_000..]) > rms(&quiet[16_000..]) * 2.5);
+    }
+
+    #[test]
     fn leveler_turns_down_the_background_between_words() {
-        // A speaker, then 0.4 s of noise 20 dB below them (above the gate):
-        // the noise must not be raised toward the target, and is turned down.
+        // A speaker, then 0.8 s of noise 22 dB below them (above the gate):
+        // the noise keeps the speaker's gain (not raised toward the target)
+        // and is turned down below it.
         let mut l = leveler::Leveler::default();
         l.process(&mut tone_at(0.2, 8_000));
         let held = l.gain();
-        let background = tone_at(0.02, 3_200);
+        let background = tone_at(0.015, 6_400);
         let mut out = background.clone();
         l.process(&mut out);
         assert!((l.gain() - held).abs() < held * 0.05, "{} {held}", l.gain());
-        assert!(rms(&out[1_600..]) < rms(&background[1_600..]));
+        assert!(rms(&out[3_200..]) < rms(&background[3_200..]) * held * 0.8);
         // Speech again plays at the speaker's gain at once.
         let mut again = tone_at(0.2, 800);
         l.process(&mut again);

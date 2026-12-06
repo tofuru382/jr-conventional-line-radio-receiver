@@ -10,26 +10,29 @@ const MAX_GAP_SECONDS = 1;
 const MAX_BUFFER_SECONDS = 1.5;
 
 // Automatic level control for live playback (mirrors native_audio::leveler in
-// src-tauri): raises quiet speakers toward a common loudness, leaves loud ones
-// alone, and turns down what is well below the speaker (hiss, noise and voices
-// in the background between words) instead of raising it with the speech.
-// The speaker's level follows loud speech at once but falls only slowly, so
-// the gain holds through a sentence rather than rising in every gap. Radio
-// transmissions are short and each may be another speaker, so speech after a
-// pause is measured afresh. Recordings are not affected.
+// src-tauri): raises quiet speakers toward a common loudness and leaves loud
+// ones alone. The speaker's level is that of their louder speech over the
+// last 1.5 s (the fifth of it that is loudest, so a short click or burst does
+// not count), so the gain holds through a sentence instead of rising in every
+// gap, and follows a new, quieter speaker within 1.5 s. Only what stays well
+// below the speaker for more than 160 ms (noise or voices in the background
+// between phrases, not quiet syllables) is turned down, by at most 6 dB.
+// Radio transmissions are short and each may be another speaker, so speech
+// after a pause is measured afresh. Recordings are not affected.
 const BLOCK = 160; // 20 ms
-const TARGET = 0.2; // the speaker's (peak) level after leveling, about −14 dBFS
+const TARGET = 0.17; // the speaker's level after leveling, about −15 dBFS
 const GATE = 0.01; // about −40 dBFS: silence, hiss or murmur between words below
 const MAX_GAIN = 2.8; // +9 dB: a distant speaker comes up, codec artefacts stay soft
 const MIN_GAIN = 0.5;
-const RISE = 0.5; // per block: follow louder speech, turn down
-const RELEASE = 0.03; // per block: follow quieter speech (about 0.7 s)
-const DRIFT = 0.004; // per block: what is below the speaker, very slowly
+const RISE = 0.5; // per block: turn down, and turn up at the start of speech
 const UP = 0.25; // per speech block: turn up
+const WINDOW_BLOCKS = 75; // the speaker's level: the last 1.5 s…
+const LOUDEST = 0.2; // …the loudest fifth of its speech blocks (at least 3)
 const SPEECH = 0.316; // within 10 dB of the speaker's level: speech
-const EXPAND = 0.15; // more than 16 dB below the speaker: turned down
-const DEPTH = 0.25; // by at most 12 dB
-const CLOSE = 0.25; // per block: turn down over about 80 ms, back up at once
+const EXPAND = 0.1; // 20 dB below the speaker…
+const HOLD_BLOCKS = 8; // …for more than 160 ms: background,
+const DEPTH = 0.5; // turned down by at most 6 dB,
+const CLOSE = 0.15; // over about 130 ms, and back up at once.
 const PAUSE_BLOCKS = 30; // 0.6 s without speech: next speech is new
 const FRESH_BLOCKS = 10; // re-measure it quickly for 200 ms
 function softLimit(x) {
@@ -38,9 +41,11 @@ function softLimit(x) {
   return Math.max(-32768, Math.min(32767, Math.round(limited * 32767)));
 }
 export class Leveler {
+  recent = [];
   level = TARGET;
   gain = 1;
   expand = 1;
+  below = 0;
   quiet = PAUSE_BLOCKS;
   fresh = 0;
   /** Returns a new Int16-range array; the input is not modified. */
@@ -59,16 +64,19 @@ export class Leveler {
           this.fresh = FRESH_BLOCKS;
           this.gain = 1;
           this.expand = 1;
-          this.level = rms;
+          this.below = 0;
+          this.recent = [];
         }
         this.quiet = 0;
       } else this.quiet++;
-      const speech = voiced && (this.fresh > 0 || rms > this.level * SPEECH);
-      if (voiced) {
-        const rate =
-          rms > this.level || this.fresh > 0 ? RISE : speech ? RELEASE : DRIFT;
-        this.level += (rms - this.level) * rate;
+      this.recent.push(voiced ? rms : 0);
+      if (this.recent.length > WINDOW_BLOCKS) this.recent.shift();
+      const speaking = this.recent.filter((v) => v > 0).sort((a, b) => b - a);
+      if (speaking.length > 0) {
+        const k = Math.max(3, Math.ceil(speaking.length * LOUDEST));
+        this.level = speaking[Math.min(k, speaking.length) - 1];
       }
+      const speech = voiced && (this.fresh > 0 || rms > this.level * SPEECH);
       const wanted = Math.min(
         MAX_GAIN,
         Math.max(MIN_GAIN, TARGET / Math.max(this.level, GATE)),
@@ -81,8 +89,13 @@ export class Leveler {
             ? this.gain + (wanted - this.gain) * (this.fresh > 0 ? RISE : UP)
             : this.gain;
       if (voiced && this.fresh > 0) this.fresh--;
-      // Downward expander relative to the speaker.
-      const open = Math.min(1, Math.max(DEPTH, rms / (this.level * EXPAND)));
+      // Background: well below the speaker for a while, within a transmission.
+      const low = rms < this.level * EXPAND && this.quiet < PAUSE_BLOCKS;
+      this.below = low ? this.below + 1 : 0;
+      const open =
+        this.below > HOLD_BLOCKS
+          ? Math.min(1, Math.max(DEPTH, rms / (this.level * EXPAND)))
+          : 1;
       const expand =
         open > this.expand ? open : this.expand + (open - this.expand) * CLOSE;
       const n = end - start;

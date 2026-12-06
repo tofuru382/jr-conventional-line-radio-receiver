@@ -212,15 +212,37 @@ test("leveler raises quiet speech, keeps loud speech unclipped and never boosts 
   assert.equal(quietLeveler.gain, 1);
 });
 
+test("leveler never buries a quieter speaker who follows a loud one without a pause", () => {
+  const l = new Leveler();
+  l.process(toneAt(0.4, 16000));
+  const held = l.gain;
+  // 18 dB quieter, straight after: it keeps the loud speaker's gain (not
+  // turned down further), and within 1.5 s is raised.
+  const quiet = toneAt(0.05, 24000);
+  const out = l.process(quiet);
+  for (let at = 0; at + 1600 <= out.length; at += 1600)
+    assert.ok(rms(out.slice(at, at + 1600)) >= rms(quiet.slice(at, at + 1600)) * held * 0.95, `at ${at}`);
+  assert.ok(rms(out.slice(16000)) > rms(quiet.slice(16000)) * 2.5);
+});
+
+test("leveler is not thrown by a short loud burst", () => {
+  const l = new Leveler();
+  l.process(toneAt(0.05, 8000));
+  const raised = l.gain;
+  l.process(toneAt(0.9, 320)); // 40 ms
+  const after = l.process(toneAt(0.05, 4000));
+  assert.ok(rms(after.slice(800)) > rms(toneAt(0.05, 3200)) * raised * 0.9);
+});
+
 test("leveler turns the background between words down instead of raising it", () => {
-  // A speaker, then noise 20 dB below them (above the gate).
+  // A speaker, then noise 22 dB below them (above the gate).
   const l = new Leveler();
   l.process(toneAt(0.2, 8000));
   const held = l.gain;
-  const background = toneAt(0.02, 3200);
+  const background = toneAt(0.015, 6400);
   const out = l.process(background);
   assert.ok(Math.abs(l.gain - held) < held * 0.05);
-  assert.ok(rms(out.slice(1600)) < rms(background.slice(1600)));
+  assert.ok(rms(out.slice(3200)) < rms(background.slice(3200)) * held * 0.8);
   // Speech again plays at the speaker's gain at once.
   const again = l.process(toneAt(0.2, 800));
   assert.ok(rms(again.slice(160)) > rms(toneAt(0.2, 640)) * held * 0.9);
