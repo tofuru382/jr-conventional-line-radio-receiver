@@ -312,6 +312,11 @@ UI snapshots update about every 180 ms. Data history holds 128 messages per chan
 Live playback starts with a 440 ms jitter buffer and schedules PCM continuously on the audio clock, before updating UI details. Small arrival delays do not interrupt playing audio. A continuous linear resampler carries the previous sample and fractional position across 40 ms PCM frames and gradually corrects clock drift (at most ±0.5%). Web Audio receives buffers at the output device's rate, scheduled on whole-sample boundaries with playback rate fixed at 1, which avoids interpolation restarts and boundary artifacts between frames. Scheduled playback is capped at 1.5 seconds to absorb batched input and poll jitter. These adjustments affect monitoring only, not recorded WAV samples.
 Stopping joins the input and processing threads; restarting creates fresh state.
 
+**AI noise reduction and leveling** (both on by default; they affect live monitoring only, recordings keep the decoded audio)
+- Noise reduction runs RNNoise ([nnnoiseless](https://github.com/jneem/nnnoiseless), BSD-3-Clause: a small recurrent neural network trained on speech and noise) on the channel being listened to. The 8 kHz speech is resampled to 48 kHz, cleaned in 10 ms frames and resampled back; a little of the original is mixed back (−20 dB always, more where it hears speech) so quiet syllables are not lost. On recorded calls, speech keeps its level and the noise between words ends 10–13 dB lower relative to it. It adds 15 ms of delay and about 1 % of one desktop core.
+- RNNoise also gives the probability that each 10 ms is speech. With noise reduction on, the leveling uses it: only what it hears as speech sets the speaker's level and turns the gain up, what it hears as no speech for more than 160 ms is turned down by 8 dB, and speech is never turned down for being quiet.
+- With noise reduction off, loudness alone decides: the speaker's level is the loudest fifth of the last 1.5 s of speech, and only what stays 20 dB below it for more than 160 ms is turned down, by at most 6 dB.
+
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings

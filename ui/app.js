@@ -1115,6 +1115,7 @@ function renderQuick() {
   $("quick-recording").classList.toggle("active", r.state === "recording");
   $("quick-auto").checked = $("auto-select").checked;
   $("quick-level").checked = $("auto-level").checked;
+  $("quick-denoise").checked = $("auto-denoise").checked;
   if ($("quick-volume").value !== $("volume").value) $("quick-volume").value = $("volume").value;
   $("quick-routes").disabled = $("route-open").disabled;
   paintRanges();
@@ -1207,6 +1208,10 @@ $("quick-auto").addEventListener("change", () => {
 $("quick-level").addEventListener("change", () => {
   $("auto-level").checked = $("quick-level").checked;
   $("auto-level").dispatchEvent(new Event("change"));
+});
+$("quick-denoise").addEventListener("change", () => {
+  $("auto-denoise").checked = $("quick-denoise").checked;
+  $("auto-denoise").dispatchEvent(new Event("change"));
 });
 $("quick-volume").addEventListener("input", () => {
   $("volume").value = $("quick-volume").value;
@@ -2613,6 +2618,35 @@ $("auto-level").addEventListener("change", () => {
   }
   applyLeveling();
   syncNativeMonitor();
+  setControls();
+});
+// AI noise reduction of the live audio (done by the receiver, see
+// receiver_core::denoise; recordings keep the original). On unless turned
+// off. Its speech probabilities also guide the leveling.
+const denoiseKey = "jr-clrr.denoise";
+$("auto-denoise").checked = true;
+try {
+  $("auto-denoise").checked = localStorage.getItem(denoiseKey) !== "off";
+} catch {
+  // Not persisted; on by default.
+}
+// Only the app's receiver can do it.
+$("auto-denoise").closest("label").hidden = !native;
+$("quick-denoise").closest("label").hidden = !native;
+function applyNoiseReduction() {
+  if (!native) return;
+  invoke("set_noise_reduction", { enabled: $("auto-denoise").checked }).catch(() => {
+    // An older receiver without it: the audio stays as decoded.
+  });
+}
+applyNoiseReduction();
+$("auto-denoise").addEventListener("change", () => {
+  try {
+    localStorage.setItem(denoiseKey, $("auto-denoise").checked ? "on" : "off");
+  } catch {
+    // The choice still applies now.
+  }
+  applyNoiseReduction();
   setControls();
 });
 $("volume").addEventListener("input", () => {

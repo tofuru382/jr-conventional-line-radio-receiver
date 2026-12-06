@@ -17,6 +17,11 @@ const MAX_BUFFER_SECONDS = 1.5;
 // gap, and follows a new, quieter speaker within 1.5 s. Only what stays well
 // below the speaker for more than 160 ms (noise or voices in the background
 // between phrases, not quiet syllables) is turned down, by at most 6 dB.
+// With noise reduction on, each frame also carries the network's speech
+// probability per 10 ms (`speech`): then only what it hears as speech sets
+// the level and turns up the gain (a quiet speaker counts, loud noise does
+// not), and what it hears as no speech for more than 160 ms is turned down
+// by 8 dB; speech is never turned down for being quiet.
 // Radio transmissions are short and each may be another speaker, so speech
 // after a pause is measured afresh. Recordings are not affected.
 const BLOCK = 160; // 20 ms
@@ -33,6 +38,9 @@ const EXPAND = 0.1; // 20 dB below the speaker…
 const HOLD_BLOCKS = 8; // …for more than 160 ms: background,
 const DEPTH = 0.5; // turned down by at most 6 dB,
 const CLOSE = 0.15; // over about 130 ms, and back up at once.
+const HEARD = 0.5; // speech probability: speech at or above
+const NOT_HEARD = 0.3; // no speech below
+const NOT_HEARD_DEPTH = 0.4; // no speech: turned down by 8 dB
 const PAUSE_BLOCKS = 30; // 0.6 s without speech: next speech is new
 const FRESH_BLOCKS = 10; // re-measure it quickly for 200 ms
 function softLimit(x) {
@@ -48,15 +56,24 @@ export class Leveler {
   below = 0;
   quiet = PAUSE_BLOCKS;
   fresh = 0;
-  /** Returns a new Int16-range array; the input is not modified. */
-  process(pcm) {
+  /**
+   * Returns a new Int16-range array; the input is not modified. `speech`:
+   * the noise reduction's speech probability per 80 samples, if any.
+   */
+  process(pcm, speech) {
     const out = Array.from(pcm);
+    const heard =
+      Array.isArray(speech) && speech.length === Math.ceil(out.length / 80) ? speech : null;
     for (let start = 0; start < out.length; start += BLOCK) {
       const end = Math.min(out.length, start + BLOCK);
       let sum = 0;
       for (let i = start; i < end; i++) sum += (out[i] / 32768) ** 2;
       const rms = Math.sqrt(sum / (end - start));
       const voiced = rms > GATE;
+      // The network's view of this block (its 10 ms parts, the likelier).
+      const probability = heard
+        ? Math.max(...heard.slice(start / 80, Math.ceil(end / 80)))
+        : null;
       if (voiced) {
         if (this.quiet >= PAUSE_BLOCKS) {
           // New speech after a pause: start from unity gain (the change
@@ -69,14 +86,18 @@ export class Leveler {
         }
         this.quiet = 0;
       } else this.quiet++;
-      this.recent.push(voiced ? rms : 0);
+      const said = probability === null ? voiced : voiced && probability >= HEARD;
+      this.recent.push(said ? rms : 0);
       if (this.recent.length > WINDOW_BLOCKS) this.recent.shift();
-      const speaking = this.recent.filter((v) => v > 0).sort((a, b) => b - a);
-      if (speaking.length > 0) {
-        const k = Math.max(3, Math.ceil(speaking.length * LOUDEST));
-        this.level = speaking[Math.min(k, speaking.length) - 1];
+      const loudest = this.recent.filter((v) => v > 0).sort((a, b) => b - a);
+      if (loudest.length > 0) {
+        const k = Math.max(3, Math.ceil(loudest.length * LOUDEST));
+        this.level = loudest[Math.min(k, loudest.length) - 1];
       }
-      const speech = voiced && (this.fresh > 0 || rms > this.level * SPEECH);
+      const speaking =
+        probability === null
+          ? voiced && (this.fresh > 0 || rms > this.level * SPEECH)
+          : said;
       const wanted = Math.min(
         MAX_GAIN,
         Math.max(MIN_GAIN, TARGET / Math.max(this.level, GATE)),
@@ -85,17 +106,24 @@ export class Leveler {
       const next =
         wanted < this.gain
           ? this.gain + (wanted - this.gain) * RISE
-          : speech
+          : speaking
             ? this.gain + (wanted - this.gain) * (this.fresh > 0 ? RISE : UP)
             : this.gain;
       if (voiced && this.fresh > 0) this.fresh--;
-      // Background: well below the speaker for a while, within a transmission.
-      const low = rms < this.level * EXPAND && this.quiet < PAUSE_BLOCKS;
+      // Background: well below the speaker for a while (or, with the
+      // network, not speech), within a transmission; never what it hears
+      // as speech.
+      const target =
+        probability !== null && probability >= HEARD
+          ? 1
+          : probability !== null && probability < NOT_HEARD
+            ? NOT_HEARD_DEPTH
+            : rms < this.level * EXPAND
+              ? Math.min(1, Math.max(DEPTH, rms / (this.level * EXPAND)))
+              : 1;
+      const low = target < 1 && this.quiet < PAUSE_BLOCKS;
       this.below = low ? this.below + 1 : 0;
-      const open =
-        this.below > HOLD_BLOCKS
-          ? Math.min(1, Math.max(DEPTH, rms / (this.level * EXPAND)))
-          : 1;
+      const open = this.below > HOLD_BLOCKS ? target : 1;
       const expand =
         open > this.expand ? open : this.expand + (open - this.expand) * CLOSE;
       const n = end - start;
@@ -234,7 +262,7 @@ export class AudioPlayer {
       const buffer = this.context.createBuffer(1, length, sampleRate);
       const data = buffer.getChannelData(0);
       // Level first (8 kHz PCM), then resample continuously to the output.
-      const pcm = this.leveler ? this.leveler.process(frame.pcm) : frame.pcm;
+      const pcm = this.leveler ? this.leveler.process(frame.pcm, frame.speech) : frame.pcm;
       this.resampler.write(pcm, this.rate, data);
       const node = this.context.createBufferSource();
       node.buffer = buffer;

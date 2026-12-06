@@ -736,6 +736,36 @@ test("volume leveling is remembered and raises quiet live audio", async (t) => {
   await app.poll();
   assert.ok(app.playback.at(-1) > (600 / 32768) * 2);
 });
+test("AI noise reduction is on unless turned off, and is remembered", async (t) => {
+  const fresh = await setup(t, { platformInfo: { android: true, soapy: false } });
+  assert.equal(fresh.$("auto-denoise").checked, true);
+  assert.equal(fresh.$("quick-denoise").checked, true);
+  assert.deepEqual(
+    fresh.calls.filter((c) => c.command === "set_noise_reduction").map((c) => c.args.enabled),
+    [true],
+  );
+  // Turned off from the compact view: the receiver is told and it is kept.
+  fresh.$("quick-denoise").checked = false;
+  fresh.$("quick-denoise").dispatchEvent(new fresh.w.Event("change"));
+  assert.equal(fresh.$("auto-denoise").checked, false);
+  assert.equal(fresh.w.localStorage.getItem("jr-clrr.denoise"), "off");
+  assert.equal(fresh.calls.filter((c) => c.command === "set_noise_reduction").at(-1).args.enabled, false);
+  const later = await setup(t, { platformInfo: { android: true, soapy: false }, storage: { "jr-clrr.denoise": "off" } });
+  assert.equal(later.$("auto-denoise").checked, false);
+  assert.equal(later.calls.filter((c) => c.command === "set_noise_reduction").at(-1).args.enabled, false);
+});
+test("the leveling follows the noise reduction's speech probabilities", async (t) => {
+  const app = await setup(t, { platformInfo: { android: true, soapy: false } });
+  const { $ } = app;
+  $("listen").checked = true;
+  await app.click("start");
+  const id = status().selected_channel ?? presets[0].id;
+  // Loud, but heard as no speech: not raised, and turned down after 160 ms.
+  const noise = (index) => ({ channel: id, epoch: 0, index, pcm: Array(320).fill(6000), speech: [0, 0, 0, 0] });
+  app.setSnapshot({ status: { ...status(), selected_channel: id }, audio: Array.from({ length: 15 }, (_, i) => noise(i)) });
+  await app.poll();
+  assert.ok(Math.abs(app.playback.at(-1)) < (6000 / 32768) * 0.6, `${app.playback.at(-1) * 32768}`);
+});
 test("receive targets, the monitored channel and auto-select survive reloading the preset", async (t) => {
   const app = await setup(t, { platformInfo: { android: true, soapy: false } });
   const { $ } = app;

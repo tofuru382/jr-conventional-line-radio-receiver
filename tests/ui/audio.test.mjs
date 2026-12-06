@@ -234,6 +234,30 @@ test("leveler is not thrown by a short loud burst", () => {
   assert.ok(rms(after.slice(800)) > rms(toneAt(0.05, 3200)) * raised * 0.9);
 });
 
+test("with speech probabilities only speech sets the level and noise is turned down", () => {
+  const heard = (len, p) => Array(Math.ceil(len / 80)).fill(p);
+  // Loud noise the network hears as no speech: it neither sets the
+  // speaker's level nor is raised, and after 160 ms it is turned down.
+  const l = new Leveler();
+  const noise = toneAt(0.3, 8000);
+  const out = l.process(noise, heard(noise.length, 0.05));
+  assert.ok(l.gain <= 1);
+  assert.ok(rms(out.slice(4000)) < rms(noise.slice(4000)) * 0.5);
+  // A quiet speaker it hears as speech straight after: raised.
+  const quiet = toneAt(0.03, 16000);
+  const raised = l.process(quiet, heard(quiet.length, 0.9));
+  assert.ok(rms(raised.slice(8000)) > rms(quiet.slice(8000)) * 2.5);
+  // Speech is never turned down for being far below the speaker.
+  const m = new Leveler();
+  m.process(toneAt(0.3, 8000), heard(8000, 0.9));
+  const held = m.gain;
+  const faint = toneAt(0.015, 4000);
+  assert.ok(rms(m.process(faint, heard(faint.length, 0.9))) >= rms(faint) * held * 0.95);
+  // Probabilities that do not match the frame are ignored.
+  const n = new Leveler();
+  assert.deepEqual(n.process(toneAt(0.3, 320), [0.1]), new Leveler().process(toneAt(0.3, 320)));
+});
+
 test("leveler turns the background between words down instead of raising it", () => {
   // A speaker, then noise 22 dB below them (above the gate).
   const l = new Leveler();

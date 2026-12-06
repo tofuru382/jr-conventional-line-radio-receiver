@@ -81,6 +81,8 @@ struct Channel {
     audio: VecDeque<(u64, Audio)>,
     progress_us: u64,
     monitored: bool,
+    /// Noise reduction of the monitored call: its epoch and last frame.
+    denoise: Option<(u64, u32, crate::denoise::Denoiser)>,
 }
 impl Channel {
     /// A copy of this channel's status; the message history and constellation
@@ -113,9 +115,29 @@ impl Channel {
                 self.audio.pop_front();
             }
         }
+        if !monitored || !self.monitored || !crate::denoise::enabled() {
+            self.denoise = None;
+        }
         self.monitored = monitored;
         if monitored {
-            audio.extend(self.audio.drain(..).map(|(_, a)| a));
+            for (_, mut a) in self.audio.drain(..) {
+                if crate::denoise::enabled() {
+                    Self::denoise(&mut self.denoise, &mut a);
+                }
+                audio.push(a);
+            }
+        }
+    }
+    /// Cleans one frame of the monitored call; a new call (epoch) or a gap
+    /// in it starts afresh, so the end of one call never leaks into the next.
+    fn denoise(state: &mut Option<(u64, u32, crate::denoise::Denoiser)>, a: &mut Audio) {
+        let continues = matches!(state, Some((epoch, last, _)) if *epoch == a.epoch && last.wrapping_add(1) == a.index);
+        if !continues {
+            *state = Some((a.epoch, a.index, crate::denoise::Denoiser::default()));
+        }
+        if let Some((_, last, d)) = state {
+            *last = a.index;
+            a.speech = d.process(&mut a.pcm);
         }
     }
 }
@@ -470,6 +492,7 @@ impl Session {
                     audio: VecDeque::new(),
                     progress_us: 0,
                     monitored: false,
+                    denoise: None,
                 }))
             })
             .collect();
@@ -1567,6 +1590,32 @@ mod tests {
     }
 
     #[test]
+    fn monitor_noise_reduction_follows_one_call_and_restarts_for_the_next() {
+        let frame = |epoch, index| Audio {
+            channel: "c".into(),
+            epoch,
+            index,
+            pcm: vec![500; 320],
+            speech: Vec::new(),
+        };
+        let mut state = None;
+        let mut a = frame(3, 10);
+        Channel::denoise(&mut state, &mut a);
+        assert_eq!(a.speech.len(), 4);
+        assert_eq!(a.pcm.len(), 320);
+        assert!(matches!(state, Some((3, 10, _))));
+        let mut b = frame(3, 11);
+        Channel::denoise(&mut state, &mut b);
+        assert!(matches!(&state, Some((3, 11, d)) if d.samples() == 640));
+        // A gap starts afresh too.
+        let mut gap = frame(3, 13);
+        Channel::denoise(&mut state, &mut gap);
+        assert!(matches!(&state, Some((3, 13, d)) if d.samples() == 320));
+        let mut c = frame(4, 0);
+        Channel::denoise(&mut state, &mut c);
+        assert!(matches!(&state, Some((4, 0, d)) if d.samples() == 320));
+    }
+    #[test]
     fn a_failing_channel_restarts_or_stops_alone() {
         // Own channel ids: other tests run sessions concurrently.
         let configs: Vec<_> = crate::pipeline::presets("west")
@@ -1946,6 +1995,7 @@ mod tests {
                         },
                         progress_us: 400_000,
                         monitored: false,
+                        denoise: None,
                         audio: VecDeque::from([(
                             200_000,
                             Audio {
@@ -1953,6 +2003,7 @@ mod tests {
                                 epoch: 0,
                                 index: 0,
                                 pcm: vec![42; 320],
+                                speech: Vec::new(),
                             },
                         )]),
                     }))
@@ -2033,6 +2084,7 @@ mod tests {
                             epoch: 0,
                             index,
                             pcm: vec![42; 320],
+                            speech: Vec::new(),
                         },
                     ));
                 }
@@ -2116,6 +2168,7 @@ mod tests {
                 epoch: 0,
                 index: 1,
                 pcm: vec![42; 320],
+                speech: Vec::new(),
             },
         ));
         c.progress_us = 2_000_000;

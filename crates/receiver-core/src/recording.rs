@@ -809,6 +809,7 @@ mod tests {
             epoch,
             index,
             pcm: vec![value; 320],
+            speech: Vec::new(),
         }
     }
     fn read_pcm(path: &Path) -> Vec<i16> {
