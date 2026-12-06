@@ -28,6 +28,10 @@ const BLOCK = 160; // 20 ms
 const TARGET = 0.17; // the speaker's level after leveling, about −15 dBFS
 const GATE = 0.01; // about −40 dBFS: silence, hiss or murmur between words below
 const MAX_GAIN = 2.8; // +9 dB: a distant speaker comes up, codec artefacts stay soft
+// With the network's speech probabilities only speech is raised, so a quiet
+// speaker (often the driver, relayed from the train) may come up to +18 dB,
+// level with the dispatcher.
+const MAX_GAIN_HEARD = 7.9;
 const MIN_GAIN = 0.5;
 const RISE = 0.5; // per block: turn down, and turn up at the start of speech
 const UP = 0.25; // per speech block: turn up
@@ -99,7 +103,7 @@ export class Leveler {
           ? voiced && (this.fresh > 0 || rms > this.level * SPEECH)
           : said;
       const wanted = Math.min(
-        MAX_GAIN,
+        heard ? MAX_GAIN_HEARD : MAX_GAIN,
         Math.max(MIN_GAIN, TARGET / Math.max(this.level, GATE)),
       );
       // Turn down fast, turn up only while the speaker speaks.

@@ -234,6 +234,16 @@ test("leveler is not thrown by a short loud burst", () => {
   assert.ok(rms(after.slice(800)) > rms(toneAt(0.05, 3200)) * raised * 0.9);
 });
 
+test("a very quiet speaker heard as speech comes up to 18 dB", () => {
+  const faint = toneAt(0.025, 16000); // about −35 dBFS
+  // +9 dB at most from loudness alone…
+  const alone = new Leveler().process(faint);
+  assert.ok(rms(alone.slice(8000)) < rms(faint.slice(8000)) * 2.9);
+  // …up to +18 dB when the network hears it as speech.
+  const out = new Leveler().process(faint, Array(Math.ceil(faint.length / 80)).fill(0.9));
+  assert.ok(rms(out.slice(8000)) > rms(faint.slice(8000)) * 6);
+});
+
 test("with speech probabilities only speech sets the level and noise is turned down", () => {
   const heard = (len, p) => Array(Math.ceil(len / 80)).fill(p);
   // Loud noise the network hears as no speech: it neither sets the

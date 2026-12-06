@@ -300,6 +300,10 @@ pub mod leveler {
     /// At most +9 dB, so a distant speaker comes up without the codec's
     /// artefacts in their speech becoming loud; loud speech may be halved.
     const MAX_GAIN: f32 = 2.8;
+    /// With the network's speech probabilities only speech is raised, so a
+    /// quiet speaker (often the driver, relayed from the train) may come up
+    /// to +18 dB, level with the dispatcher.
+    const MAX_GAIN_HEARD: f32 = 7.9;
     const MIN_GAIN: f32 = 0.5;
     /// Per block: turn down, and turn up at the start of speech.
     const RISE: f32 = 0.5;
@@ -404,7 +408,8 @@ pub mod leveler {
                     None => voiced && (self.fresh > 0 || rms > self.level * SPEECH),
                     Some(_) => said,
                 };
-                let wanted = (TARGET / self.level.max(GATE)).clamp(MIN_GAIN, MAX_GAIN);
+                let max = if heard { MAX_GAIN_HEARD } else { MAX_GAIN };
+                let wanted = (TARGET / self.level.max(GATE)).clamp(MIN_GAIN, max);
                 // Turn down fast, turn up only while the speaker speaks.
                 let next = if wanted < self.gain {
                     self.gain + (wanted - self.gain) * RISE
@@ -1156,6 +1161,22 @@ mod tests {
             assert!(rms(o) >= rms(q) * held * 0.95, "at {at}");
         }
         assert!(rms(&out[16_000..]) > rms(&quiet[16_000..]) * 2.5);
+    }
+
+    #[test]
+    fn a_very_quiet_speaker_heard_as_speech_comes_up_to_18_db() {
+        let heard = |len: usize| vec![0.9; len.div_ceil(80)];
+        // About −35 dBFS: +9 dB at most from loudness alone…
+        let faint = tone_at(0.025, 16_000);
+        let mut alone = faint.clone();
+        let mut l = leveler::Leveler::default();
+        l.process(&mut alone, &[]);
+        assert!(rms(&alone[8_000..]) < rms(&faint[8_000..]) * 2.9);
+        // …up to +18 dB when the network hears it as speech.
+        let mut out = faint.clone();
+        let mut l = leveler::Leveler::default();
+        l.process(&mut out, &heard(faint.len()));
+        assert!(rms(&out[8_000..]) > rms(&faint[8_000..]) * 6.0);
     }
 
     #[test]

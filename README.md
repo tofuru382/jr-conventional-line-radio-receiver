@@ -314,7 +314,7 @@ Stopping joins the input and processing threads; restarting creates fresh state.
 
 **AI noise reduction and leveling** (both on by default; they affect live monitoring only, recordings keep the decoded audio)
 - Noise reduction runs RNNoise ([nnnoiseless](https://github.com/jneem/nnnoiseless), BSD-3-Clause: a small recurrent neural network trained on speech and noise) on the channel being listened to. The 8 kHz speech is resampled to 48 kHz, cleaned in 10 ms frames and resampled back; a little of the original is mixed back (−20 dB always, more where it hears speech) so quiet syllables are not lost. On recorded calls, speech keeps its level and the noise between words ends 10–13 dB lower relative to it. It adds 15 ms of delay and about 1 % of one desktop core.
-- RNNoise also gives the probability that each 10 ms is speech. With noise reduction on, the leveling uses it: only what it hears as speech sets the speaker's level and turns the gain up, what it hears as no speech for more than 160 ms is turned down by 8 dB, and speech is never turned down for being quiet.
+- RNNoise also gives the probability that each 10 ms is speech. With noise reduction on, the leveling uses it: only what it hears as speech sets the speaker's level and turns the gain up (up to +18 dB, since only speech is raised, so a quiet speaker, often the driver relayed from the train, comes level with the dispatcher; +9 dB from loudness alone), what it hears as no speech for more than 160 ms is turned down by 8 dB, and speech is never turned down for being quiet.
 - With noise reduction off, loudness alone decides: the speaker's level is the loudest fifth of the last 1.5 s of speech, and only what stays 20 dB below it for more than 160 ms is turned down, by at most 6 dB.
 
 ```sh
