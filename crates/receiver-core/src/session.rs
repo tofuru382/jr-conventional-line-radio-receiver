@@ -1261,15 +1261,15 @@ fn run(
                             peak,
                             end_us,
                         };
-                        let sweeping = opt.status().phase == "sweeping";
-                        good_frames.counting.store(sweeping, Ordering::Relaxed);
+                        let counting = opt.counting();
+                        good_frames.counting.store(counting, Ordering::Relaxed);
                         {
                             // Long enough for the slowest sweep point.
                             let mut times = crate::lock(&good_frames.times);
                             while times.front().is_some_and(|&t| t + 60_000_000 < end_us) {
                                 times.pop_front();
                             }
-                            if !sweeping {
+                            if !counting {
                                 times.clear();
                             }
                         }

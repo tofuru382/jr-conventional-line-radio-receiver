@@ -28,10 +28,15 @@
 //! on the air then falls on every candidate alike. A pass stops early at a
 //! gain that clips heavily; higher gains would only clip more.
 //!
-//! Afterwards clipping steps the gain down at once, and the sweep is
-//! repeated, only while no call is active, when the floor has moved for a
-//! while (another place, another interference) and every half hour. Every
-//! gain change is a write to a dongle that is streaming, so they stay rare.
+//! Afterwards clipping steps the gain down at once, and the gain follows
+//! what is on the air in small steps: every [`NUDGE_EVERY_S`] while no call
+//! is active, it tries the next gain up or down for a second (alternately,
+//! or again the way it last moved) and compares the frames decoded there
+//! with those at its own gain just before and after; it moves there when
+//! clearly more decode ([`NUDGE_MARGIN`]). A call starting or clipping
+//! ends the trial at once. The full sweep is repeated, only while no call
+//! is active, when the floor has moved for a while (another place, another
+//! interference) and every half hour.
 
 /// Gains (dB) the sweep measures; the nearest table entries are used.
 const SWEEP_DB: [f64; 11] = [
@@ -58,6 +63,15 @@ const RESWEEP_EVERY_S: f64 = 1800.0;
 const MIN_GOOD_FRAMES: u64 = 5;
 /// How long the sweep waits for the channels to decode its last point.
 const COUNT_WAIT_S: f64 = 5.0;
+/// While tracking, a neighbouring gain is tried this often (s)…
+const NUDGE_EVERY_S: f64 = 20.0;
+/// …over this many measurement windows (as many at its own gain before
+/// and after)…
+const NUDGE_WINDOWS: usize = 2;
+/// …and taken when its frames a second exceed those at its own gain by
+/// this share and by [`NUDGE_MIN_FRAMES`].
+const NUDGE_MARGIN: f64 = 0.05;
+const NUDGE_MIN_FRAMES: f64 = 3.0;
 /// Gains with at least this share of the most frames are measured again…
 const CANDIDATE_SHARE: f64 = 0.6;
 /// …at most this many (spread over them),
@@ -169,6 +183,19 @@ enum Phase {
     Track,
 }
 
+/// A neighbouring gain being tried while tracking.
+struct Trial {
+    home: usize,
+    other: usize,
+    /// The windows (IQ µs) at the own gain before, at the other gain, and
+    /// at the own gain after.
+    before: Vec<(u64, u64)>,
+    at_other: Vec<(u64, u64)>,
+    after: Vec<(u64, u64)>,
+    /// Waiting for the frames: samples waited.
+    waited: Option<u64>,
+}
+
 pub struct GainOptimizer {
     /// Gain (dB) at each tuner index.
     table: Vec<f64>,
@@ -189,6 +216,12 @@ pub struct GainOptimizer {
     strikes: u32,
     since_sweep: u64,
     note: Option<String>,
+    /// Small steps while tracking: the trial under way, samples since the
+    /// last, which way to try next, and the latest windows at this gain.
+    trial: Option<Trial>,
+    since_nudge: u64,
+    upward: bool,
+    recent: std::collections::VecDeque<(u64, u64)>,
 }
 
 impl GainOptimizer {
@@ -213,6 +246,10 @@ impl GainOptimizer {
             strikes: 0,
             since_sweep: 0,
             note: None,
+            trial: None,
+            since_nudge: 0,
+            upward: true,
+            recent: std::collections::VecDeque::new(),
             table,
         };
         let first = optimizer.start_sweep(None);
@@ -269,13 +306,72 @@ impl GainOptimizer {
         self.index = index;
         self.skip = self.settle;
         self.acc = Accumulator::default();
+        self.recent.clear();
         self.table[index]
+    }
+
+    /// Whether decoded frames should be counted (see [`FrameCount`]):
+    /// always, as trials compare windows measured before they start.
+    pub fn counting(&self) -> bool {
+        true
+    }
+
+    /// The trial's frames once decoded: moves to the other gain when it is
+    /// clearly better; gives up after [`COUNT_WAIT_S`].
+    fn settle_trial(&mut self, samples: u64, count: FrameCount) -> Option<f64> {
+        let trial = self.trial.as_mut()?;
+        let waited = trial.waited.as_mut()?;
+        *waited += samples;
+        let late = *waited as f64 / self.rate >= COUNT_WAIT_S;
+        let mut total = |spans: &[(u64, u64)]| -> Option<(f64, f64)> {
+            let mut frames = 0;
+            let mut seconds = 0.0;
+            for &(from, to) in spans {
+                frames += count(from, to)?;
+                seconds += to.saturating_sub(from) as f64 / 1e6;
+            }
+            Some((frames as f64, seconds))
+        };
+        let (Some(before), Some(other), Some(after)) = (
+            total(&trial.before),
+            total(&trial.at_other),
+            total(&trial.after),
+        ) else {
+            if late {
+                self.trial = None;
+            }
+            return None;
+        };
+        let trial = self.trial.take()?;
+        let own = (before.0 + after.0) / (before.1 + after.1).max(1e-3);
+        let there = other.0 / other.1.max(1e-3);
+        let better =
+            there > own * (1.0 + NUDGE_MARGIN) && (there - own) * other.1 >= NUDGE_MIN_FRAMES;
+        let up = trial.other > trial.home;
+        if !better || self.index != trial.home {
+            // Next time the other way.
+            self.upward = !up;
+            return None;
+        }
+        self.upward = up;
+        let (from, to) = (self.table[trial.home], self.table[trial.other]);
+        self.note = Some(format!(
+            "受信できたフレームが多い {to:.1} dB に移りました（{from:.1} dB から、毎秒 {own:.0} → {there:.0} フレーム）"
+        ));
+        // The floor follows the gain: measure it anew.
+        self.baseline = None;
+        self.drift = 0;
+        Some(self.set_index(trial.other))
     }
 
     /// Feeds one block; `idle` means no call is active (a sweep may start).
     /// Returns a gain (dB) to set now.
     pub fn observe(&mut self, w: &Window, idle: bool, count: FrameCount) -> Option<f64> {
         self.since_sweep += w.samples;
+        self.since_nudge += w.samples;
+        if let Some(gain) = self.settle_trial(w.samples, &mut *count) {
+            return Some(gain);
+        }
         if let Phase::Count {
             points,
             waited,
@@ -341,8 +437,73 @@ impl GainOptimizer {
                 None
             }
             Phase::Count { .. } => None,
-            Phase::Track => self.track(&acc, idle),
+            Phase::Track => self.track_window(&acc, idle),
         }
+    }
+
+    /// One measurement window while tracking: a trial's step, or clipping
+    /// and drift ([`Self::track`]), or the start of a trial.
+    fn track_window(&mut self, acc: &Accumulator, idle: bool) -> Option<f64> {
+        let span = acc.span.unwrap_or_default();
+        if let Some(trial) = self.trial.as_mut() {
+            if trial.waited.is_none() && self.index == trial.other {
+                // A call or clipping: back at once, no verdict.
+                if !idle || acc.clipping() > 0 {
+                    let home = trial.home;
+                    self.upward = home > trial.other;
+                    self.trial = None;
+                    return Some(self.set_index(home));
+                }
+                trial.at_other.push(span);
+                if trial.at_other.len() < NUDGE_WINDOWS {
+                    return None;
+                }
+                let home = trial.home;
+                return Some(self.set_index(home));
+            }
+            if trial.waited.is_none() {
+                trial.after.push(span);
+                if trial.after.len() == NUDGE_WINDOWS {
+                    trial.waited = Some(0);
+                }
+            }
+        }
+        self.recent.push_back(span);
+        while self.recent.len() > NUDGE_WINDOWS {
+            self.recent.pop_front();
+        }
+        if let Some(gain) = self.track(acc, idle) {
+            self.trial = None;
+            return Some(gain);
+        }
+        let due = self.since_nudge as f64 / self.rate >= NUDGE_EVERY_S;
+        if self.trial.is_some()
+            || !due
+            || !idle
+            || acc.clipping() > 0
+            || self.strikes > 0
+            || self.recent.len() < NUDGE_WINDOWS
+        {
+            return None;
+        }
+        let other = if (self.upward && self.index + 1 < self.table.len()) || self.index == 0 {
+            self.index + 1
+        } else {
+            self.index - 1
+        };
+        if other >= self.table.len() {
+            return None;
+        }
+        self.since_nudge = 0;
+        self.trial = Some(Trial {
+            home: self.index,
+            other,
+            before: self.recent.iter().copied().collect(),
+            at_other: Vec::new(),
+            after: Vec::new(),
+            waited: None,
+        });
+        Some(self.set_index(other))
     }
 
     /// The first pass is counted: measure its best gains again in turns, or
@@ -382,6 +543,8 @@ impl GainOptimizer {
         let index = choice.index;
         self.phase = Phase::Track;
         self.since_sweep = 0;
+        self.since_nudge = 0;
+        self.trial = None;
         self.baseline = None;
         self.drift = 0;
         self.strikes = 0;
@@ -729,6 +892,20 @@ mod tests {
     /// Runs a sweep where the good frames a 40 ms block brings depend on the
     /// gain then in force and on the session time (s); returns the choice.
     fn sweep_with_frames(frames: impl Fn(f64, f64) -> u64) -> (f64, GainOptimizer) {
+        let (gain, opt, _) = drive(60.0, |_| true, frames);
+        assert_eq!(opt.status().phase, "tracking");
+        (gain, opt)
+    }
+
+    /// Runs the optimizer for `seconds`; `idle` and the good frames a 40 ms
+    /// block brings depend on the session time (s) (and the frames on the
+    /// gain then in force). Returns the final gain, the optimizer and every
+    /// gain set (time, dB).
+    fn drive(
+        seconds: f64,
+        idle: impl Fn(f64) -> bool,
+        frames: impl Fn(f64, f64) -> u64,
+    ) -> (f64, GainOptimizer, Vec<(f64, f64)>) {
         let model = Model {
             imd_from: 100.0,
             clip_from: 100.0,
@@ -736,8 +913,9 @@ mod tests {
         };
         let (mut opt, mut gain) = GainOptimizer::new(&GAINS_TENTH_DB, RATE).unwrap();
         let mut history: Vec<(u64, f64)> = Vec::new();
+        let mut set = Vec::new();
         let mut now = 0u64;
-        for _ in 0..(60.0 / 0.04) as usize {
+        for _ in 0..(seconds / 0.04) as usize {
             now += 40_000;
             history.push((now, gain));
             let mut w = model.window(gain);
@@ -751,12 +929,55 @@ mod tests {
                         .sum()
                 })
             };
-            if let Some(g) = opt.observe(&w, true, &mut count) {
+            if let Some(g) = opt.observe(&w, idle(now as f64 / 1e6), &mut count) {
                 gain = g;
+                set.push((now as f64 / 1e6, g));
             }
         }
-        assert_eq!(opt.status().phase, "tracking");
-        (gain, opt)
+        (gain, opt, set)
+    }
+
+    #[test]
+    fn while_tracking_the_gain_steps_to_where_more_frames_decode() {
+        // At first stations desensitize the tuner above 31 dB; after 70 s
+        // they are gone and up to 42 dB decodes better.
+        let frames = |gain: f64, t: f64| -> u64 {
+            match (gain, t < 70.0) {
+                (g, _) if g < 15.0 => 0,
+                (g, _) if g <= 31.0 => 10,
+                (_, true) => 7,
+                (g, false) if g <= 42.0 => 13,
+                _ => 9,
+            }
+        };
+        let (gain, opt, set) = drive(400.0, |_| true, frames);
+        assert!((31.0..=42.0).contains(&gain), "{gain} {set:?}");
+        assert!(opt.status().note.unwrap().contains("に移りました"));
+        // Before the change it stayed in the best range (trials return).
+        let before: Vec<f64> = set
+            .iter()
+            .filter(|(t, _)| (60.0..70.0).contains(t))
+            .map(|&(_, g)| g)
+            .collect();
+        assert!(before.iter().all(|&g| g <= 34.0), "{before:?}");
+    }
+
+    #[test]
+    fn trials_wait_for_quiet_and_equal_frames_keep_the_gain() {
+        // Better frames higher up, but a call is always active after the
+        // sweep: no trials.
+        let better_above = |gain: f64, _: f64| -> u64 { (gain / 5.0) as u64 };
+        let (_, _, set) = drive(60.0, |_| true, better_above);
+        let swept = set.last().unwrap().1;
+        let (gain, _, set) = drive(200.0, |t| t < 60.0, better_above);
+        assert_eq!(set.last().unwrap().1, swept);
+        assert_eq!(gain, swept);
+        // All decode alike: trials go and come back, the gain stays.
+        let alike = |gain: f64, _: f64| -> u64 { u64::from(gain >= 10.0) * 10 };
+        let (_, _, set) = drive(60.0, |_| true, alike);
+        let swept = set.last().unwrap().1;
+        let (gain, _, _) = drive(300.0, |_| true, alike);
+        assert_eq!(gain, swept);
     }
 
     #[test]
@@ -805,8 +1026,13 @@ mod tests {
         assert!((36.0..=41.0).contains(&gain), "{gain}");
         let rise = opt.status().floor_rise_db.unwrap();
         assert!(rise >= FLOOR_RISE_DB, "{rise}");
-        // Then it stays put.
-        assert!(run(&model, &mut opt, &mut gain, 60.0, true).is_empty());
+        // Then it stays put: with nothing decoded, its trials of the next
+        // gains find nothing better and return.
+        let chosen = gain;
+        let set = run(&model, &mut opt, &mut gain, 60.0, true);
+        assert!(!set.is_empty());
+        assert!(set.iter().all(|&g| (g - chosen).abs() < 5.0), "{set:?}");
+        assert_eq!(gain, chosen);
     }
 
     #[test]
@@ -865,9 +1091,13 @@ mod tests {
             clip_from: 100.0,
             extra: 10.0,
         };
-        assert!(run(&louder, &mut opt, &mut gain, 60.0, true).is_empty());
-        // Later, during a call: still nothing.
-        assert!(run(&louder, &mut opt, &mut gain, 300.0, false).is_empty());
+        let chosen = gain;
+        let set = run(&louder, &mut opt, &mut gain, 60.0, true);
+        assert!(set.iter().all(|&g| (g - chosen).abs() < 5.0), "{set:?}");
+        assert_eq!(opt.status().phase, "tracking");
+        // Later, during a call: still nothing (a trial under way returns).
+        let set = run(&louder, &mut opt, &mut gain, 300.0, false);
+        assert!(set.len() <= 1 && gain == chosen, "{set:?}");
         // Idle: a new sweep starts.
         let set = run(&louder, &mut opt, &mut gain, 1.0, true);
         assert_eq!(set.len(), 1);
