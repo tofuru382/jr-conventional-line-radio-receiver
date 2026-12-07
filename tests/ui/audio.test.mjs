@@ -234,26 +234,26 @@ test("leveler is not thrown by a short loud burst", () => {
   assert.ok(rms(after.slice(800)) > rms(toneAt(0.05, 3200)) * raised * 0.9);
 });
 
-test("chimes are held at about −20 dBFS as they fade, and the speech after is leveled", () => {
+test("chimes are turned down to −20 dBFS at most, never raised, and keep their fade", () => {
   const per = (len) => Math.ceil(len / 80);
   const block = (x, b) => rms(x.slice(b * 160, b * 160 + 160));
-  const db = (v) => 20 * Math.log10(v);
-  // A bell from about −9 dBFS fading by half every 0.2 s: turned down at
-  // once, then held while it fades by up to 12 dB more.
+  // A bell from about −9 dBFS fading by half every 0.2 s.
   const bell = toneAt(0.5, 8000).map((v, i) => Math.round(v * 0.5 ** (i / 1600)));
   const l = new Leveler();
   const out = l.process(bell, Array(per(8000)).fill(0.9), Array(per(8000)).fill(true));
-  for (let b = 2; b < 30; b++)
-    assert.ok(Math.abs(db(block(out, b)) - -20) < 2, `block ${b}: ${db(block(out, b))}`);
+  for (let b = 1; b < 50; b++) assert.ok(block(out, b) <= 0.1 * 1.02, `block ${b}: ${block(out, b)}`);
+  // The fade stays: one gain from the loudest part on.
+  const ratio = (b) => block(out, b) / block(bell, b);
+  assert.ok(Math.abs(ratio(40) - ratio(5)) < 0.02 * ratio(5));
   // Quiet speech straight after (no longer a chime): leveled as speech.
   const speech = toneAt(0.03, 8000);
   const after = l.process(speech, Array(per(8000)).fill(0.9), Array(per(8000)).fill(false));
   assert.ok(rms(after.slice(4000)) > rms(speech.slice(4000)) * 2.5);
-  // A quiet chime comes up toward the same level, by at most 12 dB.
-  const faint = toneAt(0.005, 8000);
-  const raised = new Leveler().process(faint, Array(per(8000)).fill(0.9), Array(per(8000)).fill(true));
-  assert.ok(rms(raised.slice(4000)) <= rms(faint.slice(4000)) * 4.01);
-  assert.ok(rms(raised.slice(4000)) > rms(faint.slice(4000)) * 3.9);
+  // A quiet chime is not raised.
+  const faint = toneAt(0.03, 8000);
+  const kept = new Leveler().process(faint, Array(per(8000)).fill(0.9), Array(per(8000)).fill(true));
+  assert.ok(rms(kept) <= rms(faint) * 1.01);
+  assert.ok(rms(kept.slice(4000)) >= rms(faint.slice(4000)) * 0.99);
 });
 
 test("a quiet first instant does not blast what follows", () => {

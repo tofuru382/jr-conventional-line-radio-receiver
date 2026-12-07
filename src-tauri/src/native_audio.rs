@@ -285,9 +285,9 @@ impl Resampler {
 /// for more than 160 ms is turned down by 8 dB, and speech is never turned
 /// down for being quiet. Chimes (flagged per 10 ms by the voice decoder,
 /// which plays them as the CELP core decodes them) do not count as the
-/// speaker and are held at about −20 dBFS: turned down at once, and raised
-/// by up to 12 dB as they fade (the decoded chimes fade and waver more than
-/// the ones sent), never turned down as background.
+/// speaker, are turned down at once so that their loudest part plays at
+/// about −20 dBFS, and are never raised (they fade as decoded) nor turned
+/// down as background.
 /// Radio transmissions are short and each may be another speaker, so speech
 /// after a pause is measured afresh from unity gain: from the loudest of its
 /// first 200 ms of speech, and not raised before three blocks of it.
@@ -336,14 +336,8 @@ pub mod leveler {
     const NOT_HEARD_DEPTH: f32 = 0.4;
     /// Samples per speech probability and chime flag.
     const PER_PROBABILITY: usize = 80;
-    /// Chimes are held at about −20 dBFS…
+    /// A chime's loudest part plays at most at about −20 dBFS.
     const CHIME_LEVEL: f32 = 0.1;
-    /// …raised by at most 12 dB as they fade,
-    const CHIME_MAX_GAIN: f32 = 4.0;
-    /// following their level by this much per block (about 30 ms),
-    const CHIME_FOLLOW: f32 = 0.5;
-    /// but not into a gap (below −60 dBFS).
-    const CHIME_FLOOR: f32 = 0.001;
     /// 0.6 s without speech: the next speech is a new transmission.
     const PAUSE_BLOCKS: u32 = 30;
     /// It is measured quickly for its first 200 ms.
@@ -355,7 +349,7 @@ pub mod leveler {
         gain: f32,
         expand: f32,
         below: u32,
-        chime_level: f32,
+        chime_peak: f32,
         quiet: u32,
         fresh: u32,
     }
@@ -367,7 +361,7 @@ pub mod leveler {
                 gain: 1.0,
                 expand: 1.0,
                 below: 0,
-                chime_level: 0.0,
+                chime_peak: 0.0,
                 quiet: PAUSE_BLOCKS,
                 fresh: 0,
             }
@@ -403,7 +397,7 @@ pub mod leveler {
                         self.gain = 1.0;
                         self.expand = 1.0;
                         self.below = 0;
-                        self.chime_level = 0.0;
+                        self.chime_peak = 0.0;
                         self.recent.clear();
                     }
                     self.quiet = 0;
@@ -415,15 +409,7 @@ pub mod leveler {
                     let to = (b * BLOCK + block.len()).div_ceil(PER_PROBABILITY);
                     tone[from..to].iter().any(|&t| t)
                 };
-                if !chime {
-                    self.chime_level = 0.0;
-                } else if rms > CHIME_FLOOR {
-                    self.chime_level = if self.chime_level == 0.0 {
-                        rms
-                    } else {
-                        self.chime_level + (rms - self.chime_level) * CHIME_FOLLOW
-                    };
-                }
+                self.chime_peak = if chime { self.chime_peak.max(rms) } else { 0.0 };
                 let said = !chime && voiced && probability.is_none_or(|p| p >= HEARD);
                 self.recent.push_back(if said { rms } else { 0.0 });
                 if self.recent.len() > WINDOW_BLOCKS {
@@ -465,14 +451,10 @@ pub mod leveler {
                 } else {
                     self.gain
                 };
-                // A chime: held at CHIME_LEVEL, down at once, up as it fades.
-                if chime && self.chime_level > 0.0 {
-                    let held = (CHIME_LEVEL / self.chime_level).min(CHIME_MAX_GAIN);
-                    next = if held < self.gain {
-                        held
-                    } else {
-                        self.gain + (held - self.gain) * CHIME_FOLLOW
-                    };
+                // A chime: never raised; its loudest part so far at most
+                // CHIME_LEVEL.
+                if chime {
+                    next = self.gain.min(CHIME_LEVEL / self.chime_peak.max(1e-9));
                 }
                 if voiced && !chime && self.fresh > 0 {
                     self.fresh -= 1;
@@ -1225,12 +1207,10 @@ mod tests {
     }
 
     #[test]
-    fn chimes_are_held_at_about_minus_20_dbfs_as_they_fade() {
+    fn chimes_are_turned_down_to_minus_20_dbfs_never_raised_and_keep_their_fade() {
         let per = |len: usize| len.div_ceil(80);
         let block = |x: &[i16], b: usize| rms(&x[b * 160..b * 160 + 160]);
-        let db = |v: f32| 20.0 * v.log10();
-        // A bell from about −9 dBFS fading by half every 0.2 s: turned down
-        // at once, then held while it fades by up to 12 dB more.
+        // A bell from about −9 dBFS fading by half every 0.2 s.
         let bell: Vec<i16> = tone_at(0.5, 8_000)
             .iter()
             .enumerate()
@@ -1239,22 +1219,28 @@ mod tests {
         let mut l = leveler::Leveler::default();
         let mut out = bell.clone();
         l.process(&mut out, &vec![0.9; per(8_000)], &vec![true; per(8_000)]);
-        for b in 2..30 {
-            let level = db(block(&out, b));
-            assert!((level + 20.0).abs() < 2.0, "block {b}: {level}");
+        for b in 1..50 {
+            assert!(
+                block(&out, b) <= 0.1 * 1.02,
+                "block {b}: {}",
+                block(&out, b)
+            );
         }
+        // The fade stays: one gain from the loudest part on.
+        let ratio = |b: usize| block(&out, b) / block(&bell, b);
+        assert!((ratio(40) - ratio(5)).abs() < 0.02 * ratio(5));
         // Quiet speech straight after (no longer a chime): leveled as speech.
         let speech = tone_at(0.03, 8_000);
         let mut out = speech.clone();
         l.process(&mut out, &vec![0.9; per(8_000)], &vec![false; per(8_000)]);
         assert!(rms(&out[4_000..]) > rms(&speech[4_000..]) * 2.5);
-        // A quiet chime comes up toward the same level, by at most 12 dB.
-        let faint = tone_at(0.005, 8_000);
+        // A quiet chime is not raised.
+        let faint = tone_at(0.03, 8_000);
         let mut out = faint.clone();
         let (p, t) = (vec![0.9; per(8_000)], vec![true; per(8_000)]);
         leveler::Leveler::default().process(&mut out, &p, &t);
-        assert!(rms(&out[4_000..]) <= rms(&faint[4_000..]) * 4.01);
-        assert!(rms(&out[4_000..]) > rms(&faint[4_000..]) * 3.9);
+        assert!(rms(&out) <= rms(&faint) * 1.01);
+        assert!(rms(&out[4_000..]) >= rms(&faint[4_000..]) * 0.99);
     }
 
     #[test]
