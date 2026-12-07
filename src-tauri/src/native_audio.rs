@@ -285,9 +285,10 @@ impl Resampler {
 /// for more than 160 ms is turned down by 8 dB, and speech is never turned
 /// down for being quiet. Chimes (flagged per 10 ms by the voice decoder,
 /// which plays them as the CELP core decodes them) do not count as the
-/// speaker, are turned down at once so that their loudest part plays at
-/// about −20 dBFS, and are never raised (they fade as decoded) nor turned
-/// down as background.
+/// speaker, and are never raised above their decoded level nor turned down
+/// as background: each note is turned down at once so that it plays at about
+/// −20 dBFS at most (from its loudest 100 ms, so a loud note does not bury
+/// the quieter ones after it), and fades as decoded below that.
 /// Radio transmissions are short and each may be another speaker, so speech
 /// after a pause is measured afresh from unity gain: from the loudest of its
 /// first 200 ms of speech, and not raised before three blocks of it.
@@ -336,8 +337,10 @@ pub mod leveler {
     const NOT_HEARD_DEPTH: f32 = 0.4;
     /// Samples per speech probability and chime flag.
     const PER_PROBABILITY: usize = 80;
-    /// A chime's loudest part plays at most at about −20 dBFS.
+    /// A chime note plays at most at about −20 dBFS…
     const CHIME_LEVEL: f32 = 0.1;
+    /// …from its loudest 100 ms.
+    const CHIME_NOTE_BLOCKS: usize = 5;
     /// 0.6 s without speech: the next speech is a new transmission.
     const PAUSE_BLOCKS: u32 = 30;
     /// It is measured quickly for its first 200 ms.
@@ -349,7 +352,7 @@ pub mod leveler {
         gain: f32,
         expand: f32,
         below: u32,
-        chime_peak: f32,
+        chime_recent: VecDeque<f32>,
         quiet: u32,
         fresh: u32,
     }
@@ -361,7 +364,7 @@ pub mod leveler {
                 gain: 1.0,
                 expand: 1.0,
                 below: 0,
-                chime_peak: 0.0,
+                chime_recent: VecDeque::with_capacity(CHIME_NOTE_BLOCKS + 1),
                 quiet: PAUSE_BLOCKS,
                 fresh: 0,
             }
@@ -397,7 +400,7 @@ pub mod leveler {
                         self.gain = 1.0;
                         self.expand = 1.0;
                         self.below = 0;
-                        self.chime_peak = 0.0;
+                        self.chime_recent.clear();
                         self.recent.clear();
                     }
                     self.quiet = 0;
@@ -409,7 +412,14 @@ pub mod leveler {
                     let to = (b * BLOCK + block.len()).div_ceil(PER_PROBABILITY);
                     tone[from..to].iter().any(|&t| t)
                 };
-                self.chime_peak = if chime { self.chime_peak.max(rms) } else { 0.0 };
+                if chime {
+                    self.chime_recent.push_back(rms);
+                    if self.chime_recent.len() > CHIME_NOTE_BLOCKS {
+                        self.chime_recent.pop_front();
+                    }
+                } else {
+                    self.chime_recent.clear();
+                }
                 let said = !chime && voiced && probability.is_none_or(|p| p >= HEARD);
                 self.recent.push_back(if said { rms } else { 0.0 });
                 if self.recent.len() > WINDOW_BLOCKS {
@@ -451,10 +461,16 @@ pub mod leveler {
                 } else {
                     self.gain
                 };
-                // A chime: never raised; its loudest part so far at most
-                // CHIME_LEVEL.
+                // A chime: at most unity, and its note at most CHIME_LEVEL;
+                // down from the start of the block (a note's onset hides the
+                // step), back up as fast as speech starts.
                 if chime {
-                    next = self.gain.min(CHIME_LEVEL / self.chime_peak.max(1e-9));
+                    let peak = self.chime_recent.iter().copied().fold(1e-9, f32::max);
+                    let cap = (CHIME_LEVEL / peak).min(1.0);
+                    if cap < self.gain {
+                        self.gain = cap;
+                    }
+                    next = self.gain + (cap - self.gain) * RISE;
                 }
                 if voiced && !chime && self.fresh > 0 {
                     self.fresh -= 1;
@@ -1207,40 +1223,35 @@ mod tests {
     }
 
     #[test]
-    fn chimes_are_turned_down_to_minus_20_dbfs_never_raised_and_keep_their_fade() {
+    fn each_chime_note_plays_at_minus_20_dbfs_at_most_a_loud_one_burying_none() {
         let per = |len: usize| len.div_ceil(80);
         let block = |x: &[i16], b: usize| rms(&x[b * 160..b * 160 + 160]);
-        // A bell from about −9 dBFS fading by half every 0.2 s.
-        let bell: Vec<i16> = tone_at(0.5, 8_000)
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| (v as f32 * 0.5f32.powf(i as f32 / 1_600.0)) as i16)
-            .collect();
-        let mut l = leveler::Leveler::default();
-        let mut out = bell.clone();
-        l.process(&mut out, &vec![0.9; per(8_000)], &vec![true; per(8_000)]);
-        for b in 1..50 {
+        // A loud note (about −9 dBFS), then a quieter one (−29 dBFS), then a
+        // bell fading from −9 dBFS by half every 0.2 s.
+        let quiet = tone_at(0.05, 3_200);
+        let mut input = tone_at(0.5, 3_200);
+        input.extend(&quiet);
+        input.extend(
+            tone_at(0.5, 8_000)
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| (v as f32 * 0.5f32.powf(i as f32 / 1_600.0)) as i16),
+        );
+        let mut out = input.clone();
+        let (p, t) = (vec![0.9; per(input.len())], vec![true; per(input.len())]);
+        leveler::Leveler::default().process(&mut out, &p, &t);
+        for b in 1..input.len() / 160 {
             assert!(
                 block(&out, b) <= 0.1 * 1.02,
                 "block {b}: {}",
                 block(&out, b)
             );
         }
-        // The fade stays: one gain from the loudest part on.
-        let ratio = |b: usize| block(&out, b) / block(&bell, b);
-        assert!((ratio(40) - ratio(5)).abs() < 0.02 * ratio(5));
-        // Quiet speech straight after (no longer a chime): leveled as speech.
-        let speech = tone_at(0.03, 8_000);
-        let mut out = speech.clone();
-        l.process(&mut out, &vec![0.9; per(8_000)], &vec![false; per(8_000)]);
-        assert!(rms(&out[4_000..]) > rms(&speech[4_000..]) * 2.5);
-        // A quiet chime is not raised.
-        let faint = tone_at(0.03, 8_000);
-        let mut out = faint.clone();
-        let (p, t) = (vec![0.9; per(8_000)], vec![true; per(8_000)]);
-        leveler::Leveler::default().process(&mut out, &p, &t);
-        assert!(rms(&out) <= rms(&faint) * 1.01);
-        assert!(rms(&out[4_000..]) >= rms(&faint[4_000..]) * 0.99);
+        // The quieter note plays as decoded once the loud one is 100 ms behind.
+        assert!(rms(&out[4_800..6_400]) >= rms(&quiet[1_600..]) * 0.99);
+        // The bell below −20 dBFS fades as decoded.
+        let tail = 6_400 + 4_800;
+        assert!((rms(&out[tail..]) - rms(&input[tail..])).abs() < 0.02 * rms(&input[tail..]));
     }
 
     #[test]
