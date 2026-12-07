@@ -283,9 +283,12 @@ impl Resampler {
 /// speech probability per 10 ms decides instead: only what it hears as
 /// speech sets the level and turns up the gain, what it hears as no speech
 /// for more than 160 ms is turned down by 8 dB, and speech is never turned
-/// down for being quiet. Radio transmissions are short and each may be
-/// another speaker, so speech after a pause is measured afresh from unity
-/// gain.
+/// down for being quiet. Chimes (pure tones, flagged by the receiver per
+/// 10 ms) are never raised above their own level, never turned down and do
+/// not count as the speaker; the level holds for 300 ms after each flag.
+/// Radio transmissions are short and each may be another speaker, so speech
+/// after a pause is measured afresh from unity gain: from the loudest of its
+/// first 200 ms of speech, and not raised before three blocks of it.
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub mod leveler {
     use std::collections::VecDeque;
@@ -329,8 +332,10 @@ pub mod leveler {
     const NOT_HEARD: f32 = 0.3;
     /// which is turned down by 8 dB.
     const NOT_HEARD_DEPTH: f32 = 0.4;
-    /// Samples per speech probability.
+    /// Samples per speech probability and chime flag.
     const PER_PROBABILITY: usize = 80;
+    /// The level holds this long (300 ms) after a chime flag.
+    const CHIME_HOLD_BLOCKS: u32 = 15;
     /// 0.6 s without speech: the next speech is a new transmission.
     const PAUSE_BLOCKS: u32 = 30;
     /// It is measured quickly for its first 200 ms.
@@ -342,6 +347,7 @@ pub mod leveler {
         gain: f32,
         expand: f32,
         below: u32,
+        chime: u32,
         quiet: u32,
         fresh: u32,
     }
@@ -353,6 +359,7 @@ pub mod leveler {
                 gain: 1.0,
                 expand: 1.0,
                 below: 0,
+                chime: 0,
                 quiet: PAUSE_BLOCKS,
                 fresh: 0,
             }
@@ -363,9 +370,11 @@ pub mod leveler {
             self.gain
         }
         /// `speech`: the noise reduction's speech probability per 80
+        /// samples, or empty; `tone`: the receiver's chime flags per 80
         /// samples, or empty.
-        pub fn process(&mut self, pcm: &mut [i16], speech: &[f32]) {
+        pub fn process(&mut self, pcm: &mut [i16], speech: &[f32], tone: &[bool]) {
             let heard = speech.len() == pcm.len().div_ceil(PER_PROBABILITY);
+            let toned = tone.len() == pcm.len().div_ceil(PER_PROBABILITY);
             for (b, block) in pcm.chunks_mut(BLOCK).enumerate() {
                 let probability = heard.then(|| {
                     let from = b * BLOCK / PER_PROBABILITY;
@@ -386,13 +395,25 @@ pub mod leveler {
                         self.gain = 1.0;
                         self.expand = 1.0;
                         self.below = 0;
+                        self.chime = 0;
                         self.recent.clear();
                     }
                     self.quiet = 0;
                 } else {
                     self.quiet = self.quiet.saturating_add(1);
                 }
-                let said = voiced && probability.is_none_or(|p| p >= HEARD);
+                let flagged = toned && {
+                    let from = b * BLOCK / PER_PROBABILITY;
+                    let to = (b * BLOCK + block.len()).div_ceil(PER_PROBABILITY);
+                    tone[from..to].iter().any(|&t| t)
+                };
+                if flagged {
+                    self.chime = CHIME_HOLD_BLOCKS;
+                } else {
+                    self.chime = self.chime.saturating_sub(1);
+                }
+                let chime = self.chime > 0;
+                let said = !chime && voiced && probability.is_none_or(|p| p >= HEARD);
                 self.recent.push_back(if said { rms } else { 0.0 });
                 if self.recent.len() > WINDOW_BLOCKS {
                     self.recent.pop_front();
@@ -401,14 +422,29 @@ pub mod leveler {
                     self.recent.iter().copied().filter(|&v| v > 0.0).collect();
                 if !speaking.is_empty() {
                     speaking.sort_unstable_by(|a, b| b.total_cmp(a));
-                    let k = ((speaking.len() as f32 * LOUDEST).ceil() as usize).max(3);
+                    let k = if self.fresh > 0 {
+                        1
+                    } else {
+                        ((speaking.len() as f32 * LOUDEST).ceil() as usize).max(3)
+                    };
                     self.level = speaking[k.min(speaking.len()) - 1];
                 }
-                let speaking = match probability {
-                    None => voiced && (self.fresh > 0 || rms > self.level * SPEECH),
-                    Some(_) => said,
+                let measured = speaking.len();
+                let speaking = !chime
+                    && match probability {
+                        None => voiced && (self.fresh > 0 || rms > self.level * SPEECH),
+                        Some(_) => said,
+                    };
+                // A chime: never above unity; new speech: not before three
+                // blocks of it.
+                let unity = chime || (self.fresh > 0 && measured < 3);
+                let max = if unity {
+                    1.0
+                } else if heard {
+                    MAX_GAIN_HEARD
+                } else {
+                    MAX_GAIN
                 };
-                let max = if heard { MAX_GAIN_HEARD } else { MAX_GAIN };
                 let wanted = (TARGET / self.level.max(GATE)).clamp(MIN_GAIN, max);
                 // Turn down fast, turn up only while the speaker speaks.
                 let next = if wanted < self.gain {
@@ -419,13 +455,14 @@ pub mod leveler {
                 } else {
                     self.gain
                 };
-                if voiced && self.fresh > 0 {
+                if voiced && !chime && self.fresh > 0 {
                     self.fresh -= 1;
                 }
                 // Background: well below the speaker for a while (or, with
                 // the network, not speech), within a transmission; never
                 // what it hears as speech.
                 let target = match probability {
+                    _ if chime => 1.0,
                     Some(p) if p >= HEARD => 1.0,
                     Some(p) if p < NOT_HEARD => NOT_HEARD_DEPTH,
                     _ if rms < self.level * EXPAND => {
@@ -810,9 +847,14 @@ mod android {
                 } else {
                     Vec::new()
                 };
+                let chimes: Vec<bool> = if audio.iter().all(|f| !f.tone.is_empty()) {
+                    audio.iter().flat_map(|f| f.tone.iter().copied()).collect()
+                } else {
+                    Vec::new()
+                };
                 speech.process(&mut pcm);
                 if current.level {
-                    leveler.process(&mut pcm, &speech_probability);
+                    leveler.process(&mut pcm, &speech_probability, &chimes);
                 }
                 playout.push(pcm.into_iter().map(|s| (s as f32 * gain) as i16), now);
             }
@@ -1100,12 +1142,12 @@ mod tests {
     fn leveler_raises_quiet_speech_and_leaves_loud_speech_unclipped() {
         let mut quiet = tone_at(0.03, 16_000);
         let mut l = leveler::Leveler::default();
-        l.process(&mut quiet, &[]);
+        l.process(&mut quiet, &[], &[]);
         let tail = &quiet[12_000..];
         assert!(rms(tail) > 0.03 * 0.707 * 2.5, "{}", rms(tail));
         let mut loud = tone_at(0.95, 16_000);
         let mut l = leveler::Leveler::default();
-        l.process(&mut loud, &[]);
+        l.process(&mut loud, &[], &[]);
         assert!(l.gain() <= 1.0);
         assert!(loud.iter().all(|&s| s > -32768 && s < 32767));
     }
@@ -1113,19 +1155,19 @@ mod tests {
     #[test]
     fn leveler_raises_a_quiet_transmission_within_a_quarter_second() {
         let mut quiet = tone_at(0.02, 8_000);
-        leveler::Leveler::default().process(&mut quiet, &[]);
+        leveler::Leveler::default().process(&mut quiet, &[], &[]);
         assert!(rms(&quiet[2_000..4_000]) > rms(&tone_at(0.02, 2_000)) * 2.5);
     }
 
     #[test]
     fn leveler_measures_each_transmission_afresh_after_a_pause() {
         let mut l = leveler::Leveler::default();
-        l.process(&mut tone_at(0.02, 16_000), &[]);
+        l.process(&mut tone_at(0.02, 16_000), &[], &[]);
         assert!(l.gain() > 2.5);
-        l.process(&mut vec![0; 8_000], &[]);
+        l.process(&mut vec![0; 8_000], &[], &[]);
         let loud = tone_at(0.5, 800);
         let mut out = loud.clone();
-        l.process(&mut out, &[]);
+        l.process(&mut out, &[], &[]);
         assert!(rms(&out[..160]) <= rms(&loud[..160]) * 1.05);
         assert!(l.gain() <= 1.0);
     }
@@ -1135,32 +1177,63 @@ mod tests {
         let mut hiss = tone_at(0.002, 16_000);
         let before = hiss.clone();
         let mut l = leveler::Leveler::default();
-        l.process(&mut hiss, &[]);
+        l.process(&mut hiss, &[], &[]);
         assert_eq!(l.gain(), 1.0);
         assert!(rms(&hiss) <= rms(&before));
         // After quiet speech raised the gain, a pause keeps it (no pumping).
         let mut l = leveler::Leveler::default();
-        l.process(&mut tone_at(0.03, 8_000), &[]);
+        l.process(&mut tone_at(0.03, 8_000), &[], &[]);
         let raised = l.gain();
-        l.process(&mut vec![0; 8_000], &[]);
+        l.process(&mut vec![0; 8_000], &[], &[]);
         assert!((l.gain() - raised).abs() < raised * 0.01);
     }
 
     #[test]
     fn leveler_never_buries_a_quieter_speaker_who_follows_a_loud_one() {
         let mut l = leveler::Leveler::default();
-        l.process(&mut tone_at(0.4, 16_000), &[]);
+        l.process(&mut tone_at(0.4, 16_000), &[], &[]);
         let held = l.gain();
         // 18 dB quieter, straight after: it keeps the loud speaker's gain
         // (not turned down further), and within 1.5 s is raised.
         let quiet = tone_at(0.05, 24_000);
         let mut out = quiet.clone();
-        l.process(&mut out, &[]);
+        l.process(&mut out, &[], &[]);
         for at in (0..out.len() - 1_600).step_by(1_600) {
             let (o, q) = (&out[at..at + 1_600], &quiet[at..at + 1_600]);
             assert!(rms(o) >= rms(q) * held * 0.95, "at {at}");
         }
         assert!(rms(&out[16_000..]) > rms(&quiet[16_000..]) * 2.5);
+    }
+
+    #[test]
+    fn a_chime_keeps_its_own_level_and_the_speech_after_it_is_leveled() {
+        let per = |len: usize| len.div_ceil(80);
+        let mut l = leveler::Leveler::default();
+        // A quiet chime the network takes for speech: not raised, not cut.
+        let chime = tone_at(0.03, 8_000);
+        let mut out = chime.clone();
+        l.process(&mut out, &vec![0.9; per(8_000)], &vec![true; per(8_000)]);
+        assert!(rms(&out) <= rms(&chime) * 1.01);
+        assert!(rms(&out[4_000..]) >= rms(&chime[4_000..]) * 0.99);
+        // Speech as quiet straight after: raised once the hold is over.
+        let speech = tone_at(0.03, 8_000);
+        let mut out = speech.clone();
+        l.process(&mut out, &vec![0.9; per(8_000)], &vec![false; per(8_000)]);
+        assert!(rms(&out[4_000..]) > rms(&speech[4_000..]) * 2.5);
+    }
+
+    #[test]
+    fn a_quiet_first_instant_does_not_blast_what_follows() {
+        // A transmission opening with 20 ms at −40 dBFS, then loud.
+        let mut pcm = tone_at(0.014, 160);
+        pcm.extend(tone_at(0.3, 1_600));
+        let input = pcm.clone();
+        let mut l = leveler::Leveler::default();
+        l.process(&mut pcm, &[], &[]);
+        for at in (160..1_600).step_by(160) {
+            let (o, i) = (&pcm[at..at + 160], &input[at..at + 160]);
+            assert!(rms(o) <= rms(i) * 1.05, "at {at}: {} {}", rms(o), rms(i));
+        }
     }
 
     #[test]
@@ -1170,12 +1243,12 @@ mod tests {
         let faint = tone_at(0.025, 16_000);
         let mut alone = faint.clone();
         let mut l = leveler::Leveler::default();
-        l.process(&mut alone, &[]);
+        l.process(&mut alone, &[], &[]);
         assert!(rms(&alone[8_000..]) < rms(&faint[8_000..]) * 2.9);
         // …up to +18 dB when the network hears it as speech.
         let mut out = faint.clone();
         let mut l = leveler::Leveler::default();
-        l.process(&mut out, &heard(faint.len()));
+        l.process(&mut out, &heard(faint.len()), &[]);
         assert!(rms(&out[8_000..]) > rms(&faint[8_000..]) * 6.0);
     }
 
@@ -1187,21 +1260,21 @@ mod tests {
         let mut l = leveler::Leveler::default();
         let noise = tone_at(0.3, 8_000);
         let mut out = noise.clone();
-        l.process(&mut out, &heard(noise.len(), 0.05));
+        l.process(&mut out, &heard(noise.len(), 0.05), &[]);
         assert!(l.gain() <= 1.0);
         assert!(rms(&out[4_000..]) < rms(&noise[4_000..]) * 0.5);
         // A quiet speaker it hears as speech straight after: raised.
         let quiet = tone_at(0.03, 16_000);
         let mut out = quiet.clone();
-        l.process(&mut out, &heard(quiet.len(), 0.9));
+        l.process(&mut out, &heard(quiet.len(), 0.9), &[]);
         assert!(rms(&out[8_000..]) > rms(&quiet[8_000..]) * 2.5);
         // Speech is never turned down for being far below the speaker.
         let mut l = leveler::Leveler::default();
-        l.process(&mut tone_at(0.3, 8_000), &heard(8_000, 0.9));
+        l.process(&mut tone_at(0.3, 8_000), &heard(8_000, 0.9), &[]);
         let held = l.gain();
         let faint = tone_at(0.015, 4_000);
         let mut out = faint.clone();
-        l.process(&mut out, &heard(faint.len(), 0.9));
+        l.process(&mut out, &heard(faint.len(), 0.9), &[]);
         assert!(rms(&out) >= rms(&faint) * held * 0.95);
     }
 
@@ -1211,16 +1284,16 @@ mod tests {
         // the noise keeps the speaker's gain (not raised toward the target)
         // and is turned down below it.
         let mut l = leveler::Leveler::default();
-        l.process(&mut tone_at(0.2, 8_000), &[]);
+        l.process(&mut tone_at(0.2, 8_000), &[], &[]);
         let held = l.gain();
         let background = tone_at(0.015, 6_400);
         let mut out = background.clone();
-        l.process(&mut out, &[]);
+        l.process(&mut out, &[], &[]);
         assert!((l.gain() - held).abs() < held * 0.05, "{} {held}", l.gain());
         assert!(rms(&out[3_200..]) < rms(&background[3_200..]) * held * 0.8);
         // Speech again plays at the speaker's gain at once.
         let mut again = tone_at(0.2, 800);
-        l.process(&mut again, &[]);
+        l.process(&mut again, &[], &[]);
         assert!(rms(&again[160..]) > rms(&tone_at(0.2, 640)) * held * 0.9);
     }
 

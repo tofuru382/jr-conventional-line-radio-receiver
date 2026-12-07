@@ -234,6 +234,28 @@ test("leveler is not thrown by a short loud burst", () => {
   assert.ok(rms(after.slice(800)) > rms(toneAt(0.05, 3200)) * raised * 0.9);
 });
 
+test("a chime keeps its own level and the speech after it is leveled", () => {
+  const per = (len) => Math.ceil(len / 80);
+  const l = new Leveler();
+  // A quiet chime the network takes for speech: not raised, not cut.
+  const chime = toneAt(0.03, 8000);
+  const out = l.process(chime, Array(per(8000)).fill(0.9), Array(per(8000)).fill(true));
+  assert.ok(rms(out) <= rms(chime) * 1.01);
+  assert.ok(rms(out.slice(4000)) >= rms(chime.slice(4000)) * 0.99);
+  // Speech as quiet straight after: raised once the hold is over.
+  const speech = toneAt(0.03, 8000);
+  const after = l.process(speech, Array(per(8000)).fill(0.9), Array(per(8000)).fill(false));
+  assert.ok(rms(after.slice(4000)) > rms(speech.slice(4000)) * 2.5);
+});
+
+test("a quiet first instant does not blast what follows", () => {
+  // A transmission opening with 20 ms at −40 dBFS, then loud.
+  const input = [...toneAt(0.014, 160), ...toneAt(0.3, 1600)];
+  const out = new Leveler().process(input);
+  for (let at = 160; at < 1600; at += 160)
+    assert.ok(rms(out.slice(at, at + 160)) <= rms(input.slice(at, at + 160)) * 1.05, `at ${at}`);
+});
+
 test("a very quiet speaker heard as speech comes up to 18 dB", () => {
   const faint = toneAt(0.025, 16000); // about −35 dBFS
   // +9 dB at most from loudness alone…

@@ -22,8 +22,15 @@ const MAX_BUFFER_SECONDS = 1.5;
 // the level and turns up the gain (a quiet speaker counts, loud noise does
 // not), and what it hears as no speech for more than 160 ms is turned down
 // by 8 dB; speech is never turned down for being quiet.
+// Chimes (pure tones held at one pitch, flagged by the receiver per 10 ms in
+// `tone`) are never raised above their own level, never turned down, and
+// do not count as the speaker; the level holds for 300 ms after each flag,
+// as a melody chime is flagged only on its held notes.
 // Radio transmissions are short and each may be another speaker, so speech
-// after a pause is measured afresh. Recordings are not affected.
+// after a pause is measured afresh: from the loudest of its first 200 ms of
+// speech, and not raised above unity before three blocks of it (a quiet
+// first instant would otherwise blast what follows). Recordings are not
+// affected.
 const BLOCK = 160; // 20 ms
 const TARGET = 0.17; // the speaker's level after leveling, about −15 dBFS
 const GATE = 0.01; // about −40 dBFS: silence, hiss or murmur between words below
@@ -45,6 +52,7 @@ const CLOSE = 0.15; // over about 130 ms, and back up at once.
 const HEARD = 0.5; // speech probability: speech at or above
 const NOT_HEARD = 0.3; // no speech below
 const NOT_HEARD_DEPTH = 0.4; // no speech: turned down by 8 dB
+const CHIME_HOLD_BLOCKS = 15; // 300 ms after a chime flag
 const PAUSE_BLOCKS = 30; // 0.6 s without speech: next speech is new
 const FRESH_BLOCKS = 10; // re-measure it quickly for 200 ms
 function softLimit(x) {
@@ -58,16 +66,19 @@ export class Leveler {
   gain = 1;
   expand = 1;
   below = 0;
+  chime = 0;
   quiet = PAUSE_BLOCKS;
   fresh = 0;
   /**
    * Returns a new Int16-range array; the input is not modified. `speech`:
-   * the noise reduction's speech probability per 80 samples, if any.
+   * the noise reduction's speech probability per 80 samples, if any;
+   * `tone`: the receiver's chime flags per 80 samples, if any.
    */
-  process(pcm, speech) {
+  process(pcm, speech, tone) {
     const out = Array.from(pcm);
     const heard =
       Array.isArray(speech) && speech.length === Math.ceil(out.length / 80) ? speech : null;
+    const tones = Array.isArray(tone) && tone.length === Math.ceil(out.length / 80) ? tone : null;
     for (let start = 0; start < out.length; start += BLOCK) {
       const end = Math.min(out.length, start + BLOCK);
       let sum = 0;
@@ -86,24 +97,33 @@ export class Leveler {
           this.gain = 1;
           this.expand = 1;
           this.below = 0;
+          this.chime = 0;
           this.recent = [];
         }
         this.quiet = 0;
       } else this.quiet++;
-      const said = probability === null ? voiced : voiced && probability >= HEARD;
+      if (tones && tones.slice(start / 80, Math.ceil(end / 80)).some(Boolean))
+        this.chime = CHIME_HOLD_BLOCKS;
+      else if (this.chime > 0) this.chime--;
+      const chime = this.chime > 0;
+      const said =
+        !chime && (probability === null ? voiced : voiced && probability >= HEARD);
       this.recent.push(said ? rms : 0);
       if (this.recent.length > WINDOW_BLOCKS) this.recent.shift();
       const loudest = this.recent.filter((v) => v > 0).sort((a, b) => b - a);
       if (loudest.length > 0) {
-        const k = Math.max(3, Math.ceil(loudest.length * LOUDEST));
+        const k = this.fresh > 0 ? 1 : Math.max(3, Math.ceil(loudest.length * LOUDEST));
         this.level = loudest[Math.min(k, loudest.length) - 1];
       }
       const speaking =
-        probability === null
+        !chime &&
+        (probability === null
           ? voiced && (this.fresh > 0 || rms > this.level * SPEECH)
-          : said;
+          : said);
+      // A chime: never above unity; new speech: not before 3 blocks of it.
+      const unity = chime || (this.fresh > 0 && loudest.length < 3);
       const wanted = Math.min(
-        heard ? MAX_GAIN_HEARD : MAX_GAIN,
+        unity ? 1 : heard ? MAX_GAIN_HEARD : MAX_GAIN,
         Math.max(MIN_GAIN, TARGET / Math.max(this.level, GATE)),
       );
       // Turn down fast, turn up only while the speaker speaks.
@@ -113,12 +133,13 @@ export class Leveler {
           : speaking
             ? this.gain + (wanted - this.gain) * (this.fresh > 0 ? RISE : UP)
             : this.gain;
-      if (voiced && this.fresh > 0) this.fresh--;
+      if (voiced && !chime && this.fresh > 0) this.fresh--;
       // Background: well below the speaker for a while (or, with the
       // network, not speech), within a transmission; never what it hears
       // as speech.
-      const target =
-        probability !== null && probability >= HEARD
+      const target = chime
+        ? 1
+        : probability !== null && probability >= HEARD
           ? 1
           : probability !== null && probability < NOT_HEARD
             ? NOT_HEARD_DEPTH
@@ -266,7 +287,9 @@ export class AudioPlayer {
       const buffer = this.context.createBuffer(1, length, sampleRate);
       const data = buffer.getChannelData(0);
       // Level first (8 kHz PCM), then resample continuously to the output.
-      const pcm = this.leveler ? this.leveler.process(frame.pcm, frame.speech) : frame.pcm;
+      const pcm = this.leveler
+        ? this.leveler.process(frame.pcm, frame.speech, frame.tone)
+        : frame.pcm;
       this.resampler.write(pcm, this.rate, data);
       const node = this.context.createBufferSource();
       node.buffer = buffer;

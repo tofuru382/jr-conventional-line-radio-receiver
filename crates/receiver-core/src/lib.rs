@@ -14,6 +14,7 @@ pub mod session;
 pub mod source;
 #[cfg(feature = "synthesis")]
 pub mod synthesis;
+pub mod tone;
 pub mod tuning;
 #[cfg(feature = "usb")]
 pub mod usb;

@@ -57,6 +57,10 @@ pub struct Audio {
     /// speech (monitor audio with noise reduction on; otherwise empty).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub speech: Vec<f32>,
+    /// Per 10 ms of `pcm`, whether a chime sounds (monitor audio; see
+    /// `crate::tone`; otherwise empty).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tone: Vec<bool>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Received {
@@ -567,6 +571,7 @@ impl Pipeline {
                 index: out.index,
                 pcm: out.pcm.to_vec(),
                 speech: Vec::new(),
+                tone: Vec::new(),
             });
         }
         audio

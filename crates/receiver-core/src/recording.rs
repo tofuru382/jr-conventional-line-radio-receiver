@@ -810,6 +810,7 @@ mod tests {
             index,
             pcm: vec![value; 320],
             speech: Vec::new(),
+            tone: Vec::new(),
         }
     }
     fn read_pcm(path: &Path) -> Vec<i16> {
