@@ -234,18 +234,26 @@ test("leveler is not thrown by a short loud burst", () => {
   assert.ok(rms(after.slice(800)) > rms(toneAt(0.05, 3200)) * raised * 0.9);
 });
 
-test("a chime keeps its own level and the speech after it is leveled", () => {
+test("chimes are held at about −20 dBFS as they fade, and the speech after is leveled", () => {
   const per = (len) => Math.ceil(len / 80);
+  const block = (x, b) => rms(x.slice(b * 160, b * 160 + 160));
+  const db = (v) => 20 * Math.log10(v);
+  // A bell from about −9 dBFS fading by half every 0.2 s: turned down at
+  // once, then held while it fades by up to 12 dB more.
+  const bell = toneAt(0.5, 8000).map((v, i) => Math.round(v * 0.5 ** (i / 1600)));
   const l = new Leveler();
-  // A quiet chime the network takes for speech: not raised, not cut.
-  const chime = toneAt(0.03, 8000);
-  const out = l.process(chime, Array(per(8000)).fill(0.9), Array(per(8000)).fill(true));
-  assert.ok(rms(out) <= rms(chime) * 1.01);
-  assert.ok(rms(out.slice(4000)) >= rms(chime.slice(4000)) * 0.99);
-  // Speech as quiet straight after: raised once the hold is over.
+  const out = l.process(bell, Array(per(8000)).fill(0.9), Array(per(8000)).fill(true));
+  for (let b = 2; b < 30; b++)
+    assert.ok(Math.abs(db(block(out, b)) - -20) < 2, `block ${b}: ${db(block(out, b))}`);
+  // Quiet speech straight after (no longer a chime): leveled as speech.
   const speech = toneAt(0.03, 8000);
   const after = l.process(speech, Array(per(8000)).fill(0.9), Array(per(8000)).fill(false));
   assert.ok(rms(after.slice(4000)) > rms(speech.slice(4000)) * 2.5);
+  // A quiet chime comes up toward the same level, by at most 12 dB.
+  const faint = toneAt(0.005, 8000);
+  const raised = new Leveler().process(faint, Array(per(8000)).fill(0.9), Array(per(8000)).fill(true));
+  assert.ok(rms(raised.slice(4000)) <= rms(faint.slice(4000)) * 4.01);
+  assert.ok(rms(raised.slice(4000)) > rms(faint.slice(4000)) * 3.9);
 });
 
 test("a quiet first instant does not blast what follows", () => {

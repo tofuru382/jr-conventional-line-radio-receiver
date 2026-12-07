@@ -237,6 +237,13 @@ async fn subscribe_monitor_audio(
 fn set_noise_reduction(enabled: bool) {
     receiver_core::denoise::set_enabled(enabled);
 }
+
+/// Voice without the learned resynthesis (see
+/// `receiver_core::denoise::set_plain_voice`).
+#[tauri::command]
+fn set_voice_resynthesis(enabled: bool) {
+    receiver_core::denoise::set_plain_voice(!enabled);
+}
 /// What the pushed monitor audio carries; `enabled` false stops draining.
 #[tauri::command]
 async fn set_monitor_push(
@@ -563,6 +570,7 @@ pub fn run() {
             test_rtl_tcp,
             subscribe_monitor_audio,
             set_noise_reduction,
+            set_voice_resynthesis,
             set_monitor_push
         ])
         .on_window_event(|window, event| {

@@ -758,6 +758,23 @@ test("AI noise reduction is on unless turned off, and is remembered", async (t) 
   assert.equal(later.$("auto-denoise").checked, false);
   assert.equal(later.calls.filter((c) => c.command === "set_noise_reduction").at(-1).args.enabled, false);
 });
+test("voice resynthesis is on unless turned off, and is remembered", async (t) => {
+  const fresh = await setup(t, { platformInfo: { android: true, soapy: false } });
+  const sent = (app) =>
+    app.calls.filter((c) => c.command === "set_voice_resynthesis").map((c) => c.args.enabled);
+  assert.equal(fresh.$("voice-resynthesis").checked, true);
+  assert.deepEqual(sent(fresh), [true]);
+  fresh.$("voice-resynthesis").checked = false;
+  fresh.$("voice-resynthesis").dispatchEvent(new fresh.w.Event("change"));
+  assert.equal(fresh.w.localStorage.getItem("jr-clrr.voice"), "off");
+  assert.deepEqual(sent(fresh), [true, false]);
+  const later = await setup(t, {
+    platformInfo: { android: true, soapy: false },
+    storage: { "jr-clrr.voice": "off" },
+  });
+  assert.equal(later.$("voice-resynthesis").checked, false);
+  assert.deepEqual(sent(later), [false]);
+});
 test("the leveling follows the noise reduction's speech probabilities", async (t) => {
   const app = await setup(t, { platformInfo: { android: true, soapy: false } });
   const { $ } = app;

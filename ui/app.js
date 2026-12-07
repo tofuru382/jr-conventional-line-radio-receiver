@@ -2640,6 +2640,32 @@ function applyNoiseReduction() {
   });
 }
 applyNoiseReduction();
+// The learned resynthesis of voice (on unless turned off): smoother, but it
+// shapes each frame from those around it, which some voices hear as an
+// echo. Off, voice plays as the CELP core decodes it (recordings too).
+const resynthesisKey = "jr-clrr.voice";
+$("voice-resynthesis").checked = true;
+try {
+  $("voice-resynthesis").checked = localStorage.getItem(resynthesisKey) !== "off";
+} catch {
+  // Not persisted; on by default.
+}
+$("voice-resynthesis").closest("label").hidden = !native;
+function applyResynthesis() {
+  if (!native) return;
+  invoke("set_voice_resynthesis", { enabled: $("voice-resynthesis").checked }).catch(() => {
+    // An older receiver: it always resynthesizes.
+  });
+}
+applyResynthesis();
+$("voice-resynthesis").addEventListener("change", () => {
+  try {
+    localStorage.setItem(resynthesisKey, $("voice-resynthesis").checked ? "on" : "off");
+  } catch {
+    // The choice still applies now.
+  }
+  applyResynthesis();
+});
 $("auto-denoise").addEventListener("change", () => {
   try {
     localStorage.setItem(denoiseKey, $("auto-denoise").checked ? "on" : "off");

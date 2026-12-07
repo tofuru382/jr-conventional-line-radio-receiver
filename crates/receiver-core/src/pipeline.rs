@@ -57,8 +57,9 @@ pub struct Audio {
     /// speech (monitor audio with noise reduction on; otherwise empty).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub speech: Vec<f32>,
-    /// Per 10 ms of `pcm`, whether a chime sounds (monitor audio; see
-    /// `crate::tone`; otherwise empty).
+    /// Per 10 ms of `pcm`, whether it is a chime (the voice decoder plays
+    /// chimes as the CELP core decodes them; the level control neither
+    /// raises them nor takes them for speech).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tone: Vec<bool>,
 }
@@ -571,7 +572,7 @@ impl Pipeline {
                 index: out.index,
                 pcm: out.pcm.to_vec(),
                 speech: Vec::new(),
-                tone: Vec::new(),
+                tone: vec![out.chime; out.pcm.len().div_ceil(80)],
             });
         }
         audio

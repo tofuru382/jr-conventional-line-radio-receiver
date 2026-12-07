@@ -85,12 +85,10 @@ struct Channel {
     listening: Option<Listening>,
 }
 /// Processing of the monitored call's audio, from its first frame (or the
-/// first after a gap): chime flags for the level control, and noise
-/// reduction when on.
+/// first after a gap): noise reduction when on.
 struct Listening {
     epoch: u64,
     last: u32,
-    tone: crate::tone::ToneDetector,
     denoiser: Option<crate::denoise::Denoiser>,
 }
 impl Channel {
@@ -136,9 +134,9 @@ impl Channel {
             }
         }
     }
-    /// Flags chimes in one frame of the monitored call and, when `denoise`,
-    /// cleans it; a new call (epoch) or a gap in it starts afresh, so the
-    /// end of one call never leaks into the next.
+    /// When `denoise`, cleans one frame of the monitored call; a new call
+    /// (epoch) or a gap in it starts afresh, so the end of one call never
+    /// leaks into the next.
     fn listen(state: &mut Option<Listening>, a: &mut Audio, denoise: bool) {
         let continues = state
             .as_ref()
@@ -148,17 +146,16 @@ impl Channel {
             _ => state.insert(Listening {
                 epoch: a.epoch,
                 last: a.index,
-                tone: crate::tone::ToneDetector::default(),
                 denoiser: None,
             }),
         };
         s.last = a.index;
-        a.tone = s.tone.push(&a.pcm);
         if denoise {
+            let chime = a.tone.iter().any(|&t| t);
             a.speech = s
                 .denoiser
                 .get_or_insert_with(Default::default)
-                .process(&mut a.pcm);
+                .process(&mut a.pcm, chime);
         } else {
             s.denoiser = None;
         }
@@ -1632,7 +1629,6 @@ mod tests {
         let mut a = frame(3, 10);
         Channel::listen(&mut state, &mut a, true);
         assert_eq!(a.speech.len(), 4);
-        assert_eq!(a.tone.len(), 4);
         assert_eq!(a.pcm.len(), 320);
         assert_eq!(cleaned(&state), Some(320));
         let mut b = frame(3, 11);
@@ -1645,11 +1641,9 @@ mod tests {
         let mut c = frame(4, 0);
         Channel::listen(&mut state, &mut c, true);
         assert_eq!(cleaned(&state), Some(320));
-        // Noise reduction off: chimes are still flagged, the audio is not
-        // cleaned.
+        // Noise reduction off: the audio is not cleaned.
         let mut d = frame(4, 1);
         Channel::listen(&mut state, &mut d, false);
-        assert_eq!(d.tone.len(), 4);
         assert!(d.speech.is_empty());
         assert_eq!(d.pcm, vec![500; 320]);
         assert_eq!(cleaned(&state), None);

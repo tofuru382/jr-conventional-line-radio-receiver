@@ -21,6 +21,8 @@ pub struct Input {
 pub struct Output {
     pub index: u64,
     pub pcm: Pcm,
+    /// Played from the CELP core as (part of) a chime.
+    pub chime: bool,
 }
 struct SourceFrame {
     input: Input,
@@ -89,9 +91,29 @@ fn synth(
     Ok(pcm)
 }
 
+/// The CELP core's output for one frame, and whether a chime sounds in it.
+struct NativeFrame {
+    key: u64,
+    pcm: Pcm,
+    chime: bool,
+}
+/// A chime flag covers the 120 ms before it (the steady span)…
+const CHIME_BEFORE: usize = 3;
+/// …and the frames played from the core run from 3 frames before a chime
+/// (the synthesis looks ahead that far) to 7 after it (280 ms: the gaps
+/// between a melody's notes).
+const CHIME_AHEAD: u64 = 3;
+const CHIME_AFTER: u64 = 7;
+/// The core's frames kept for output.
+const NATIVE_KEEP: usize = 16;
+
 #[derive(Default)]
 pub struct Pipeline {
     native: Native,
+    natives: VecDeque<NativeFrame>,
+    chimes: crate::chime::ChimeDetector,
+    /// Whether the last frame out was the core's.
+    plain: bool,
     features: SourceFeatures,
     sources: Sources,
     base_synthesis: Vocoder,
@@ -134,6 +156,20 @@ impl Pipeline {
             return Err(());
         }
         let observed = self.native.decode(&input.payload)?;
+        let chime = self.chimes.push(&observed.pcm);
+        if chime {
+            for f in self.natives.iter_mut().rev().take(CHIME_BEFORE) {
+                f.chime = true;
+            }
+        }
+        self.natives.push_back(NativeFrame {
+            key: input.key,
+            pcm: observed.pcm,
+            chime,
+        });
+        while self.natives.len() > NATIVE_KEEP {
+            self.natives.pop_front();
+        }
         let base = self.features.process(&input.payload, &input.controls)?;
         let components = self
             .sources
@@ -369,11 +405,43 @@ impl Pipeline {
             }
         };
         self.previous_gain = Some(frame.gain[3]);
+        let (pcm, chime) = self.play(&frame.input, pcm);
         self.output.push_back(Output {
             index: frame.input.key,
             pcm,
+            chime,
         });
         Ok(())
+    }
+    /// The frame to play: the learned resynthesis, or the CELP core's own
+    /// output around chimes (which the resynthesis, made for speech, draws
+    /// down and smears) and throughout when [`crate::rendering::plain`].
+    /// A switch crossfades over the first 10 ms. Also whether it is a chime.
+    fn play(&mut self, input: &Input, learned: Pcm) -> (Pcm, bool) {
+        let key = input.key;
+        let Some(mut native) = self.natives.iter().find(|f| f.key == key).map(|f| f.pcm) else {
+            self.plain = false;
+            return (learned, false);
+        };
+        fade(&mut native, input);
+        let chime = self
+            .natives
+            .iter()
+            .any(|f| f.chime && f.key + CHIME_AFTER >= key && f.key <= key + CHIME_AHEAD);
+        let plain = crate::rendering::plain() || chime;
+        let (mut chosen, other) = if plain {
+            (native, learned)
+        } else {
+            (learned, native)
+        };
+        if plain != self.plain {
+            for n in 0..80 {
+                let w = (n + 1) as f32 / 81.0;
+                chosen[n] = round_even(chosen[n] as f32 * w + other[n] as f32 * (1.0 - w)) as i16;
+            }
+        }
+        self.plain = plain;
+        (chosen, chime)
     }
     pub fn finish(&mut self) -> Result<Option<Output>, ()> {
         if !self.finished {

@@ -22,10 +22,11 @@ const MAX_BUFFER_SECONDS = 1.5;
 // the level and turns up the gain (a quiet speaker counts, loud noise does
 // not), and what it hears as no speech for more than 160 ms is turned down
 // by 8 dB; speech is never turned down for being quiet.
-// Chimes (pure tones held at one pitch, flagged by the receiver per 10 ms in
-// `tone`) are never raised above their own level, never turned down, and
-// do not count as the speaker; the level holds for 300 ms after each flag,
-// as a melody chime is flagged only on its held notes.
+// Chimes (flagged per 10 ms in `tone` by the voice decoder, which plays them
+// as the CELP core decodes them, and from their first instant) do not count
+// as the speaker and are held at about −20 dBFS: turned down at once, and
+// raised by up to 12 dB as they fade (the decoded chimes fade and waver more
+// than the ones sent), never turned down as background.
 // Radio transmissions are short and each may be another speaker, so speech
 // after a pause is measured afresh: from the loudest of its first 200 ms of
 // speech, and not raised above unity before three blocks of it (a quiet
@@ -52,7 +53,10 @@ const CLOSE = 0.15; // over about 130 ms, and back up at once.
 const HEARD = 0.5; // speech probability: speech at or above
 const NOT_HEARD = 0.3; // no speech below
 const NOT_HEARD_DEPTH = 0.4; // no speech: turned down by 8 dB
-const CHIME_HOLD_BLOCKS = 15; // 300 ms after a chime flag
+const CHIME_LEVEL = 0.1; // chimes held at about −20 dBFS…
+const CHIME_MAX_GAIN = 4; // …raised by at most 12 dB as they fade
+const CHIME_FOLLOW = 0.5; // per block: follow a chime's level (about 30 ms)
+const CHIME_FLOOR = 0.001; // below −60 dBFS: a gap in the chime, not followed
 const PAUSE_BLOCKS = 30; // 0.6 s without speech: next speech is new
 const FRESH_BLOCKS = 10; // re-measure it quickly for 200 ms
 function softLimit(x) {
@@ -66,7 +70,7 @@ export class Leveler {
   gain = 1;
   expand = 1;
   below = 0;
-  chime = 0;
+  chimeLevel = 0;
   quiet = PAUSE_BLOCKS;
   fresh = 0;
   /**
@@ -97,15 +101,16 @@ export class Leveler {
           this.gain = 1;
           this.expand = 1;
           this.below = 0;
-          this.chime = 0;
+          this.chimeLevel = 0;
           this.recent = [];
         }
         this.quiet = 0;
       } else this.quiet++;
-      if (tones && tones.slice(start / 80, Math.ceil(end / 80)).some(Boolean))
-        this.chime = CHIME_HOLD_BLOCKS;
-      else if (this.chime > 0) this.chime--;
-      const chime = this.chime > 0;
+      const chime = !!tones && tones.slice(start / 80, Math.ceil(end / 80)).some(Boolean);
+      if (!chime) this.chimeLevel = 0;
+      else if (rms > CHIME_FLOOR)
+        this.chimeLevel =
+          this.chimeLevel === 0 ? rms : this.chimeLevel + (rms - this.chimeLevel) * CHIME_FOLLOW;
       const said =
         !chime && (probability === null ? voiced : voiced && probability >= HEARD);
       this.recent.push(said ? rms : 0);
@@ -120,19 +125,25 @@ export class Leveler {
         (probability === null
           ? voiced && (this.fresh > 0 || rms > this.level * SPEECH)
           : said);
-      // A chime: never above unity; new speech: not before 3 blocks of it.
-      const unity = chime || (this.fresh > 0 && loudest.length < 3);
+      // New speech: not raised before 3 blocks of it.
+      const unity = this.fresh > 0 && loudest.length < 3;
       const wanted = Math.min(
         unity ? 1 : heard ? MAX_GAIN_HEARD : MAX_GAIN,
         Math.max(MIN_GAIN, TARGET / Math.max(this.level, GATE)),
       );
+
       // Turn down fast, turn up only while the speaker speaks.
-      const next =
+      let next =
         wanted < this.gain
           ? this.gain + (wanted - this.gain) * RISE
           : speaking
             ? this.gain + (wanted - this.gain) * (this.fresh > 0 ? RISE : UP)
             : this.gain;
+      if (chime && this.chimeLevel > 0) {
+        // Held at CHIME_LEVEL: down at once, up as it fades.
+        const held = Math.min(CHIME_MAX_GAIN, CHIME_LEVEL / this.chimeLevel);
+        next = held < this.gain ? held : this.gain + (held - this.gain) * CHIME_FOLLOW;
+      }
       if (voiced && !chime && this.fresh > 0) this.fresh--;
       // Background: well below the speaker for a while (or, with the
       // network, not speech), within a transmission; never what it hears

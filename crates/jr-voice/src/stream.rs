@@ -15,6 +15,9 @@ struct QueuedFrame {
 pub struct Output {
     pub index: u32,
     pub pcm: Pcm,
+    /// Played from the CELP core as (part of) a chime: the level control
+    /// should neither raise it nor take it for speech.
+    pub chime: bool,
 }
 pub struct VoiceStream {
     predictor: Predictor,
@@ -60,6 +63,7 @@ impl Default for VoiceStream {
             output: [Output {
                 index: 0,
                 pcm: [0; 320],
+                chime: false,
             }; 16],
             output_head: 0,
             output_count: 0,
@@ -155,6 +159,7 @@ impl VoiceStream {
                         self.emit(Output {
                             index: u32::try_from(output.index).map_err(|_| ())?,
                             pcm: output.pcm,
+                            chime: output.chime,
                         })?;
                     }
                     if self.pipeline.has_pending() {
@@ -204,6 +209,7 @@ impl VoiceStream {
             self.emit(Output {
                 index: u32::try_from(output.index).map_err(|_| ())?,
                 pcm: output.pcm,
+                chime: output.chime,
             })?;
         }
         Ok(())
@@ -227,6 +233,7 @@ impl VoiceStream {
             self.emit(Output {
                 index: u32::try_from(output.index).map_err(|_| ())?,
                 pcm: output.pcm,
+                chime: output.chime,
             })?;
         }
         self.fade_in = false;

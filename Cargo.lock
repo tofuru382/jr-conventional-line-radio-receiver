@@ -2963,7 +2963,6 @@ dependencies = [
  "nnnoiseless",
  "pkg-config",
  "rtlsdr-nusb",
- "rustfft",
  "serde",
  "serde_json",
 ]

@@ -196,9 +196,18 @@ frames. Within-block gain slopes, power normalization, the inferred gain curve,
 peak limiting, and round-to-nearest-even quantization produce PCM16. Fades at
 reception gaps use 80 samples, as described below.
 
-Speech, passenger broadcast chimes, and call channel chimes use this same pipeline.
-There is no chime classifier, separate melody generator, sinusoidal chime bank,
-or speech/chime crossfade. Model coefficients are fixed during decoding; only
+Speech, passenger broadcast chimes, and call channel chimes use this same pipeline,
+but during chimes the CELP core's own output plays: the synthesis is made for speech,
+draws a held note down by 8–11 dB and, shaping each frame from those around it,
+lets neighbouring notes sound into it. [`chime.rs`](src/chime.rs) examines the core's
+output every 10 ms: the strongest peak of the last 64 ms either carries a third of the
+energy and moves under 0.4 %, or carries 85 % of it with its second harmonic under
+−21 dB, and has no fundamental at a half
+or a third of its frequency, in 8 of the last 12 steps. With the lookahead, the switch
+covers 3 frames before a chime to 7 after, crossfading over the first 10 ms. Outputs
+carry it as `chime`, which the receiver's level control uses.
+`rendering::set_plain(true)` plays every frame, speech included, from the core.
+Model coefficients are fixed during decoding; only
 per-stream state changes. All coefficients and tables are packaged with the crate;
 inference needs neither a GPU nor an external model service.
 
