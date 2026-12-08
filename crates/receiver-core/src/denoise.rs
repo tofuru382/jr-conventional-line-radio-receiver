@@ -2,10 +2,11 @@
 //! recordings keep the decoder's output). RNNoise (nnnoiseless, a small
 //! recurrent network trained on speech and noise) works on 48 kHz, so the
 //! 8 kHz speech is resampled up, cleaned in 10 ms frames and resampled back.
-//! A little of the original is mixed back (−20 dB, more while the network
-//! hears speech) so that quiet syllables it would take are not lost. On
-//! decoded calls this lowers the noise between words by 10–13 dB relative to
-//! the speech. Each 10 ms also gets the network's probability that it is
+//! The cleaned audio is mixed half and half with the original (a little more
+//! of the original while the network hears speech): fully cleaned (10–13 dB
+//! less noise between words) voices sounded processed, and half and half was
+//! picked by ear as the least so. The noise between words is a few dB lower,
+//! and quiet syllables the network would take are not lost. Each 10 ms also gets the network's probability that it is
 //! speech, which the page's level control uses to tell the speaker from the
 //! background.
 //!
@@ -27,10 +28,13 @@ const SPAN: usize = TAPS.div_ceil(RATIO);
 /// The cleaned audio lags the input by both filters' group delay and one
 /// network frame (8 kHz samples).
 const DELAY: usize = (TAPS - 1) / RATIO + CHUNK;
+/// The cleaned audio's share: half (fully cleaned, voices sounded
+/// processed; with half of the original they did not, in listening tests).
+const WET: f32 = 0.5;
 /// The original mixed back: this much always…
-const DRY: f32 = 0.1;
+const DRY: f32 = 0.55;
 /// …and this much more in proportion to the speech probability.
-const DRY_SPEECH: f32 = 0.25;
+const DRY_SPEECH: f32 = 0.125;
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
 
@@ -109,7 +113,7 @@ impl Default for Denoiser {
             low: std::iter::repeat_n(0.0, SPAN).collect(),
             dry: std::iter::repeat_n(0.0, DELAY).collect(),
             mix: DRY,
-            wet: 1.0,
+            wet: WET,
             passing: false,
             high: vec![0.0; TAPS - 1],
             pending: Vec::with_capacity(CHUNK),
@@ -182,7 +186,7 @@ impl Denoiser {
         let (mix, wet) = if self.passing {
             (1.0, 0.0)
         } else {
-            (DRY + DRY_SPEECH * speech, 1.0)
+            (DRY + DRY_SPEECH * speech, WET)
         };
         let base = self.high.len();
         self.high.extend_from_slice(&self.clean);
@@ -241,9 +245,9 @@ mod tests {
         assert_eq!(speech.len(), input.len() / CHUNK);
         // After the network has settled (the last 2 s).
         let (a, b) = (rms(&input[8_000..]), rms(&out[8_000..]));
-        assert!(b < a * 0.6, "{a} {b}");
-        // The original mixed back keeps a floor (−20 dB).
-        assert!(b > a * 0.08, "{a} {b}");
+        assert!(b < a * 0.85, "{a} {b}");
+        // The original mixed back keeps a floor (about −5 dB).
+        assert!(b > a * 0.5, "{a} {b}");
         assert!(speech[100..].iter().all(|&p| p < 0.5));
     }
 
