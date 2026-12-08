@@ -130,12 +130,13 @@ impl Biquad {
 /// muffled); this puts the core's band above 2.7 kHz back:
 /// `learned + HP(g · core − learned)`, so below the crossover the learned
 /// output is untouched (no phase sum). `g` matches the core to the learned
-/// level in 1–2.6 kHz (smoothed over about 200 ms).
+/// level in 1–2 kHz, over about 2 s: matched frame by frame, it fell on
+/// fricatives (little 1–2 kHz in the resynthesis) and took their highs too.
 #[derive(Clone, Copy)]
 struct HighBand {
     /// 4th-order Butterworth high-pass at 2.7 kHz (8 kHz rate).
     high: [Biquad; 2],
-    /// Band-pass 1–2.6 kHz for the learned output and the core's.
+    /// Band-pass 1–2 kHz for the learned output and the core's.
     learned_mid: [Biquad; 2],
     core_mid: [Biquad; 2],
     /// Smoothed mid-band power of each.
@@ -153,13 +154,13 @@ const HIGH_PASS: [[f64; 5]; 2] = [
 ];
 const MID_PASS: [[f64; 5]; 2] = [
     [
-        0.20657208382614786,
-        0.4131441676522957,
-        0.20657208382614786,
-        0.48710933956104097,
-        0.40490392191442026,
+        0.09763107293781749,
+        0.19526214587563498,
+        0.09763107293781749,
+        -0.16652395733582223,
+        0.5348424251148557,
     ],
-    [1.0, -2.0, 1.0, -0.9452897612968165, 0.4836103136022978],
+    [1.0, -2.0, 1.0, -1.0524274591616383, 0.6232365229099976],
 ];
 impl Default for HighBand {
     fn default() -> Self {
@@ -185,9 +186,9 @@ impl HighBand {
             pc += Self::chain(&mut self.core_mid, c as f64).powi(2);
         }
         let n = learned.len() as f64;
-        self.power.0 = 0.8 * self.power.0 + 0.2 * pl / n + 1e-3;
-        self.power.1 = 0.8 * self.power.1 + 0.2 * pc / n + 1e-3;
-        let g = (self.power.0 / self.power.1).sqrt().min(1.5);
+        self.power.0 = 0.98 * self.power.0 + 0.02 * pl / n + 1e-3;
+        self.power.1 = 0.98 * self.power.1 + 0.02 * pc / n + 1e-3;
+        let g = (self.power.0 / self.power.1).sqrt().min(2.0);
         let mut out = [0i16; 320];
         for ((o, &l), &c) in out.iter_mut().zip(learned).zip(core) {
             let d = Self::chain(&mut self.high, g * c as f64 - l as f64);
@@ -584,20 +585,20 @@ mod high_band_tests {
         };
         let mut band = HighBand::default();
         let mut out = Vec::new();
-        for frame in 0..25 {
+        for frame in 0..250 {
             let mut learned = [0i16; 320];
             let mut core = [0i16; 320];
             for i in 0..320 {
                 let n = frame * 320 + i;
                 // The learned output: speech band only, 6 dB under the core.
-                learned[i] = (tone(n, 1500.0, 2000.0) + tone(n, 3500.0, 100.0)) as i16;
-                core[i] = (tone(n, 1500.0, 4000.0) + tone(n, 3500.0, 1600.0)) as i16;
+                learned[i] = (tone(n, 1400.0, 2000.0) + tone(n, 3500.0, 100.0)) as i16;
+                core[i] = (tone(n, 1400.0, 4000.0) + tone(n, 3500.0, 1600.0)) as i16;
             }
             out.extend(band.restore(&learned, &core));
         }
         let settled = &out[out.len() - 3200..];
-        let (mid, high) = (amplitude(settled, 1500.0), amplitude(settled, 3500.0));
-        // 1.5 kHz stays the learned output's; 3.5 kHz is the core's, at
+        let (mid, high) = (amplitude(settled, 1400.0), amplitude(settled, 3500.0));
+        // 1.4 kHz stays the learned output's; 3.5 kHz is the core's, at
         // the learned level (half).
         assert!((mid / 2000.0 - 1.0).abs() < 0.05, "{mid}");
         assert!((high / 800.0 - 1.0).abs() < 0.1, "{high}");
