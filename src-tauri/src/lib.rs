@@ -410,6 +410,29 @@ async fn capture_iq(
     session.capture_iq(path.clone(), seconds.unwrap_or(10.0))?;
     Ok(path.to_string_lossy().into_owned())
 }
+/// Saves every call's IQ to the recordings folder's IQ subfolder while
+/// receiving (see `receiver_core::session::set_iq_on_calls`); `enabled`
+/// false stops it.
+#[tauri::command]
+async fn set_iq_on_calls(
+    enabled: bool,
+    directory: Option<String>,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    let folder = if enabled {
+        Some(
+            match directory.filter(|d| !d.trim().is_empty()) {
+                Some(d) => std::path::PathBuf::from(d.trim()),
+                None => recording_directory::default_directory(&app)?,
+            }
+            .join(recordings::IQ_FOLDER),
+        )
+    } else {
+        None
+    };
+    receiver_core::session::set_iq_on_calls(folder);
+    Ok(())
+}
 #[tauri::command]
 async fn list_iq_captures(
     directory: Option<String>,
@@ -571,6 +594,7 @@ pub fn run() {
             subscribe_monitor_audio,
             set_noise_reduction,
             set_voice_resynthesis,
+            set_iq_on_calls,
             set_monitor_push
         ])
         .on_window_event(|window, event| {

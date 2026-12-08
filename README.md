@@ -214,6 +214,8 @@ On Android, “録音を聞く” plays saved recordings inside the app; live au
 Captures go to an `IQ` folder inside the recordings folder, named like `iq-20261123T061112Z-352603125Hz-240000.wav` (UTC time, centre frequency, sample rate). They are PCM16 stereo (I left, Q right): about 9.6 MB per 10 s at 240 kS/s, about 96 MB at 2.4 MS/s.
 A thread of its own writes them; if storage falls behind, the capture stops early without stopping reception (what was written replays). Saved captures are listed in the same dialog, with where they were saved. On desktop, “この IQ で受信” (receive this IQ) sets the input kind and centre frequency to that file. The Android version has no IQ WAV input: its captures are for sending on for analysis. A capture contains every call in the band.
 
+With “通話があったら IQ を自動で保存” (save IQ when there is a call) on, every call is saved the same way without pressing anything: from 3 s before the call is heard (decoding lags the IQ) to 2 s after the last call in the band ended, one file per call (calls less than 2 s apart share one) and at most 2 minutes per file (a longer call goes on in the next file). Nothing is written while the band is quiet. It is off by default (about 58 MB per minute at 240 kS/s), applies to every reception until turned off, and is not done while an IQ WAV file is playing. A capture asked for with “IQ を保存” is still possible during a call.
+
 ## IQ playback and CLI
 
 Choose “IQ WAV ファイル” (IQ WAV file) in the GUI to decode all selected channels in real time.

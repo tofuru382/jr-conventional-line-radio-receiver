@@ -714,6 +714,14 @@
           >
           <button id="iq-capture" type="button" disabled>IQ を保存</button>
         </div>
+        <div class="iq-capture-bar">
+          <label class="check-label" for="iq-on-calls"
+            ><input id="iq-on-calls" type="checkbox" />通話があったら IQ を自動で保存</label
+          >
+        </div>
+        <p class="field-hint">
+          通話が聞こえる 3 秒前から終わって 2 秒後までを 1 件ずつ保存します（1 件最長 2 分・240 kS/s で 1 分あたり約 58 MB）。
+        </p>
         <p id="iq-capture-status" class="field-hint" role="status"></p>
         <div id="iq-files" class="iq-files"></div>
       </div>

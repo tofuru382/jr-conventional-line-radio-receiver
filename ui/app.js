@@ -484,7 +484,8 @@ function iqReplayable() {
 }
 function renderIqCapture() {
   const receiving = running && lastSnapshot?.state === "receiving";
-  const saving = iqCapture?.state === "saving";
+  // A capture asked for (one of a call does not hold the button).
+  const saving = iqCapture?.state === "saving" && !iqCapture.auto;
   $("iq-capture").disabled = !native || busy || !receiving || saving;
   $("iq-seconds").disabled = !native || saving;
   $("iq-capture").textContent = saving ? "保存中…" : "IQ を保存";
@@ -493,11 +494,13 @@ function renderIqCapture() {
     ? iqMessage
     : !c
       ? ""
-      : c.state === "saving"
-        ? `保存中… 残り ${Math.max(0, Math.ceil(c.seconds - c.written_seconds))} 秒`
-        : c.state === "saved"
-          ? `保存しました（${c.written_seconds.toFixed(0)} 秒・${megabytes(c.bytes)}）${c.message ? `：${c.message}` : ""}${c.path ? ` 保存先：${c.path}` : ""}`
-          : c.message || "IQ を保存できませんでした";
+      : c.state === "saving" && c.auto
+        ? `通話の IQ を保存中…（${Math.floor(c.written_seconds)} 秒）`
+        : c.state === "saving"
+          ? `保存中… 残り ${Math.max(0, Math.ceil(c.seconds - c.written_seconds))} 秒`
+          : c.state === "saved"
+            ? `${c.auto ? "通話の IQ を" : ""}保存しました（${c.written_seconds.toFixed(0)} 秒・${megabytes(c.bytes)}）${c.message ? `：${c.message}` : ""}${c.path ? ` 保存先：${c.path}` : ""}`
+            : c.message || "IQ を保存できませんでした";
   const iqStatus = $("iq-capture-status");
   iqStatus.classList.toggle("field-error", Boolean(iqMessage && iqMessage !== "削除しました" && !iqMessage.startsWith("入力を")) || Boolean(c && c.state !== "saving" && c.state !== "saved"));
   if ($("iq-capture-status").textContent !== status) $("iq-capture-status").textContent = status;
@@ -508,11 +511,37 @@ function renderIqCapture() {
 }
 // From each snapshot: progress, and the file list once a capture ends.
 function noteIqCapture(next) {
-  const finished = iqCapture?.state === "saving" && next && next.state !== "saving";
+  // (A call's capture can be followed at once by the next call's.)
+  const finished = iqCapture?.state === "saving" && next && (next.state !== "saving" || next.path !== iqCapture.path);
   iqCapture = next ?? iqCapture;
   if (finished) void refreshIqFiles();
 }
 $("iq-seconds").addEventListener("change", renderIqCapture);
+// Calls' IQ saved automatically (off unless turned on: the files are large).
+const iqOnCallsKey = "jr-clrr.iqOnCalls";
+try {
+  $("iq-on-calls").checked = localStorage.getItem(iqOnCallsKey) === "on";
+} catch {
+  // Not persisted; off by default.
+}
+function applyIqOnCalls() {
+  if (!native) return;
+  invoke("set_iq_on_calls", { enabled: $("iq-on-calls").checked, directory: iqDirectory() }).catch((e) => {
+    iqMessage = friendlyError(e);
+    renderIqCapture();
+  });
+}
+$("iq-on-calls").addEventListener("change", () => {
+  try {
+    localStorage.setItem(iqOnCallsKey, $("iq-on-calls").checked ? "on" : "off");
+  } catch {
+    // The choice still applies now.
+  }
+  iqMessage = "";
+  applyIqOnCalls();
+  renderIqCapture();
+});
+$("record-directory").addEventListener("change", applyIqOnCalls);
 $("iq-capture").addEventListener("click", async () => {
   iqMessage = "";
   $("iq-capture").disabled = true;
@@ -1357,6 +1386,7 @@ $("record-browse").addEventListener("click", async () => {
       clearRecordingError();
       void persistPreferences();
       void refreshIqFiles();
+      applyIqOnCalls();
     }
   } catch (e) {
     recordingActionError = String(e.message ?? e);
@@ -2320,6 +2350,8 @@ async function startReception() {
       fail("音声を再生できません。音声オンにすると再試行します。");
     });
     await flushPreferences();
+    // The folder for calls' IQ, as it is now.
+    applyIqOnCalls();
     if (input.kind === "usb" && platform.android) {
       // Built-in driver: Android hands the dongle over (asking first if needed).
       const problem = usbProblem(window.JrAndroid?.requestUsb?.());

@@ -187,7 +187,29 @@ pub struct IqCapture {
     pub seconds: f64,
     pub written_seconds: f64,
     pub bytes: u64,
+    /// Saved automatically for a call ([`set_iq_on_calls`]).
+    #[serde(default)]
+    pub auto: bool,
 }
+
+/// Where calls' IQ is saved automatically (None: not saved). For every
+/// session: while any channel has a call, the raw band is written to a file
+/// in this folder, from [`CALL_IQ_BEFORE_S`] before the call was heard to
+/// [`CALL_IQ_AFTER_S`] after it ended, at most [`CALL_IQ_MAX_S`] per file.
+static CALL_IQ: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
+pub fn set_iq_on_calls(folder: Option<std::path::PathBuf>) {
+    *crate::lock(&CALL_IQ) = folder;
+}
+fn iq_on_calls() -> Option<std::path::PathBuf> {
+    crate::lock(&CALL_IQ).clone()
+}
+/// Kept before a call is heard (decoding and the monitor lag the IQ by
+/// about a second), …
+pub const CALL_IQ_BEFORE_S: f64 = 3.0;
+/// … kept after the last call ended, …
+pub const CALL_IQ_AFTER_S: f64 = 2.0;
+/// … and the longest file (at 240 kS/s, about 115 MB).
+pub const CALL_IQ_MAX_S: f64 = 120.0;
 #[derive(Clone, Serialize)]
 pub struct Overview {
     pub running: bool,
@@ -754,7 +776,11 @@ impl Session {
         if s.state != "receiving" {
             return Err("受信中に保存してください。".into());
         }
-        if s.iq_request.is_some() || s.iq.as_ref().is_some_and(|c| c.state == "saving") {
+        if s.iq_request.is_some()
+            || s.iq
+                .as_ref()
+                .is_some_and(|c| c.state == "saving" && !c.auto)
+        {
             return Err("IQ を保存中です。".into());
         }
         let seconds = if seconds.is_finite() {
@@ -770,6 +796,7 @@ impl Session {
             seconds,
             written_seconds: 0.0,
             bytes: 0,
+            auto: false,
         });
         s.iq_request = Some((path, samples));
         Ok(())
@@ -813,6 +840,7 @@ impl IqWriter {
         file.write_all(&16u16.to_le_bytes())?;
         file.write_all(b"data\0\0\0\0")?;
         let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(IQ_QUEUE);
+        let mine = path.to_string_lossy().into_owned();
         std::thread::Builder::new()
             .name("iq-capture".into())
             .spawn(move || {
@@ -837,7 +865,11 @@ impl IqWriter {
                     file.get_ref().sync_all()
                 });
                 let mut s = crate::lock(&shared);
-                if let Some(c) = s.iq.as_mut().filter(|c| c.state == "saving") {
+                // This capture's status (another may have started since).
+                if let Some(c) =
+                    s.iq.as_mut()
+                        .filter(|c| c.state == "saving" && c.path == mine)
+                {
                     c.bytes = data + 44;
                     c.written_seconds = data as f64 / 4.0 / rate;
                     match result {
@@ -847,7 +879,7 @@ impl IqWriter {
                             c.message = Some(format!("IQ を保存できません：{e}"));
                         }
                     }
-                    if c.state == "saved" && c.written_seconds + 0.05 < c.seconds {
+                    if c.state == "saved" && !c.auto && c.written_seconds + 0.05 < c.seconds {
                         c.message
                             .get_or_insert_with(|| "受信が止まったため途中までになりました".into());
                     }
@@ -863,14 +895,12 @@ impl IqWriter {
     /// Queues `iq`; returns true when the requested length has been queued,
     /// or the reason the capture stopped.
     fn write(&mut self, iq: &[Complex32]) -> Result<bool, String> {
-        let n = (iq.len() as u64).min(self.remaining) as usize;
-        let mut bytes = Vec::with_capacity(n * 4);
-        for s in &iq[..n] {
-            for v in [s.real, s.imaginary] {
-                let x = (v * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
-                bytes.extend_from_slice(&x.to_le_bytes());
-            }
-        }
+        self.write_bytes(iq_bytes(iq))
+    }
+    /// [`Self::write`] for IQ already in the file's format.
+    fn write_bytes(&mut self, mut bytes: Vec<u8>) -> Result<bool, String> {
+        let n = ((bytes.len() / 4) as u64).min(self.remaining) as usize;
+        bytes.truncate(n * 4);
         let tx = self.tx.as_ref().ok_or("IQ の保存は終わっています")?;
         match tx.try_send(bytes) {
             Ok(()) => {}
@@ -890,6 +920,202 @@ impl IqWriter {
     }
     fn written_seconds(&self) -> f64 {
         self.written as f64 / self.rate
+    }
+}
+/// One block for [`CallIq`], with its file and status: a new file in
+/// `folder` when a call starts, its progress in the snapshot's `iq_capture`
+/// (unless a capture asked for is being saved).
+fn save_calls(
+    call_iq: &mut CallIq,
+    iq: &[Complex32],
+    calls: bool,
+    folder: &std::path::Path,
+    center: f64,
+    rate: f64,
+    shared: &Arc<Mutex<Shared>>,
+) {
+    let mut opened = None;
+    let step = call_iq.push(iq_bytes(iq), calls, rate, || {
+        let path = folder.join(iq_capture_file_name(center, rate));
+        let made = std::fs::create_dir_all(folder).and_then(|_| {
+            IqWriter::create(
+                path.clone(),
+                (CALL_IQ_MAX_S * rate) as u64,
+                rate,
+                shared.clone(),
+            )
+        });
+        match made {
+            Ok(w) => {
+                opened = Some(path);
+                Some(w)
+            }
+            // A file of this second exists (the last one was just cut
+            // off): the next block tries again.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+            Err(e) => {
+                let mut s = crate::lock(shared);
+                if !s.iq.as_ref().is_some_and(|c| c.state == "saving") {
+                    s.iq = Some(IqCapture {
+                        state: "failed",
+                        path: path.to_string_lossy().into_owned(),
+                        message: Some(format!("通話の IQ を保存できません：{e}")),
+                        seconds: CALL_IQ_MAX_S,
+                        written_seconds: 0.0,
+                        bytes: 0,
+                        auto: true,
+                    });
+                }
+                None
+            }
+        }
+    });
+    let mut s = crate::lock(shared);
+    if let Some(path) = opened {
+        if !s
+            .iq
+            .as_ref()
+            .is_some_and(|c| c.state == "saving" && !c.auto)
+        {
+            s.iq = Some(IqCapture {
+                state: "saving",
+                path: path.to_string_lossy().into_owned(),
+                message: None,
+                seconds: CALL_IQ_MAX_S,
+                written_seconds: 0.0,
+                bytes: 0,
+                auto: true,
+            });
+        }
+    }
+    if step != CallStep::Kept {
+        if let Some(c) = s.iq.as_mut().filter(|c| c.state == "saving" && c.auto) {
+            c.written_seconds = call_iq.written_seconds().max(c.written_seconds);
+            if let CallStep::Closed(Some(e)) = &step {
+                if !e.is_empty() {
+                    c.message = Some(e.clone());
+                }
+            }
+        }
+    }
+}
+/// IQ in the capture file's format: 16-bit I then Q per sample.
+fn iq_bytes(iq: &[Complex32]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(iq.len() * 4);
+    for s in iq {
+        for v in [s.real, s.imaginary] {
+            let x = (v * 32767.0).round().clamp(-32768.0, 32767.0) as i16;
+            bytes.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    bytes
+}
+
+/// Automatic IQ capture of calls ([`set_iq_on_calls`]): keeps the last
+/// [`CALL_IQ_BEFORE_S`] of IQ; when a call is heard, opens a file and writes
+/// what came before, then everything until [`CALL_IQ_AFTER_S`] after the
+/// calls ended (or [`CALL_IQ_MAX_S`]).
+struct CallIq {
+    before: VecDeque<Vec<u8>>,
+    before_samples: u64,
+    writer: Option<IqWriter>,
+    /// Samples since the last call while writing.
+    quiet: u64,
+}
+/// What [`CallIq::push`] did.
+#[derive(Debug, PartialEq)]
+enum CallStep {
+    /// Kept for a call to come.
+    Kept,
+    /// Opened a file (its writer from `open`) and wrote.
+    Opened,
+    Wrote,
+    /// Wrote and closed the file (the call ended, the file is full, or it
+    /// failed: the reason).
+    Closed(Option<String>),
+}
+impl CallIq {
+    fn new() -> Self {
+        Self {
+            before: VecDeque::new(),
+            before_samples: 0,
+            writer: None,
+            quiet: 0,
+        }
+    }
+    fn writing(&self) -> bool {
+        self.writer.is_some()
+    }
+    fn written_seconds(&self) -> f64 {
+        self.writer.as_ref().map_or(0.0, IqWriter::written_seconds)
+    }
+    /// One block of IQ (`bytes`, in the file's format) and whether a call
+    /// is active. `open` makes the writer for a new file (None: it could
+    /// not, and the IQ is kept as before).
+    fn push(
+        &mut self,
+        bytes: Vec<u8>,
+        calls: bool,
+        rate: f64,
+        open: impl FnOnce() -> Option<IqWriter>,
+    ) -> CallStep {
+        let samples = (bytes.len() / 4) as u64;
+        let mut step = CallStep::Wrote;
+        if self.writer.is_none() {
+            if calls {
+                if let Some(w) = open() {
+                    self.writer = Some(w);
+                    self.quiet = 0;
+                    step = CallStep::Opened;
+                }
+            }
+            if self.writer.is_none() {
+                self.before_samples += samples;
+                self.before.push_back(bytes);
+                let keep = (CALL_IQ_BEFORE_S * rate) as u64;
+                while self.before_samples > keep {
+                    let dropped = self.before.pop_front().map_or(0, |b| b.len() / 4);
+                    self.before_samples -= dropped as u64;
+                }
+                return CallStep::Kept;
+            }
+        }
+        let Some(writer) = self.writer.as_mut() else {
+            return CallStep::Kept;
+        };
+        // What came before, in one piece (the writer's queue is short).
+        let bytes = if self.before.is_empty() {
+            bytes
+        } else {
+            let mut all = Vec::with_capacity(self.before_samples as usize * 4 + bytes.len());
+            for block in self.before.drain(..) {
+                all.extend_from_slice(&block);
+            }
+            all.extend_from_slice(&bytes);
+            all
+        };
+        let outcome = writer.write_bytes(bytes);
+        self.before_samples = 0;
+        self.quiet = if calls { 0 } else { self.quiet + samples };
+        let ended = self.quiet as f64 >= CALL_IQ_AFTER_S * rate;
+        match outcome {
+            Ok(false) if !ended => step,
+            Ok(_) => {
+                // Dropping the writer closes the file.
+                self.writer = None;
+                CallStep::Closed(None)
+            }
+            Err(e) => {
+                self.writer = None;
+                CallStep::Closed(Some(e))
+            }
+        }
+    }
+    /// Closes the file at once (the setting was turned off).
+    fn stop(&mut self) {
+        self.writer = None;
+        self.before.clear();
+        self.before_samples = 0;
     }
 }
 
@@ -1040,6 +1266,11 @@ fn run(
     let start = Instant::now();
     let mut window = (Instant::now(), 0u64);
     let mut iq_capture: Option<IqWriter> = None;
+    // Calls' IQ (set_iq_on_calls); not for IQ files, which are captures
+    // already. Whether a call is active is checked every quarter second.
+    let mut call_iq = CallIq::new();
+    let record_calls = !matches!(config.input, Input::Wave { .. });
+    let mut calls_checked = (0u64, false);
     let mut afc = crate::afc::Afc::default();
     let mut afc_due = rate as u64;
     let mut buf = vec![Complex32::default(); block_samples(rate)];
@@ -1210,6 +1441,27 @@ fn run(
                         if !matches!(outcome, Ok(false)) {
                             iq_capture = None;
                         }
+                    }
+                    match iq_on_calls().filter(|_| record_calls) {
+                        Some(folder) => {
+                            if samples >= calls_checked.0 {
+                                calls_checked = (
+                                    samples + (rate / 4.0) as u64,
+                                    !crate::lock(monitor).snapshot().1.is_empty(),
+                                );
+                            }
+                            save_calls(
+                                &mut call_iq,
+                                &buf[..n],
+                                calls_checked.1,
+                                &folder,
+                                center,
+                                rate,
+                                shared,
+                            );
+                        }
+                        None if call_iq.writing() => call_iq.stop(),
+                        None => {}
                     }
                     samples += n as u64;
                     window.1 += n as u64;
@@ -1589,6 +1841,164 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod call_iq {
+        use super::*;
+
+        const RATE: f64 = 1000.0;
+        const BLOCK: usize = 100;
+
+        fn shared() -> Arc<Mutex<Shared>> {
+            Arc::new(Mutex::new(Shared {
+                state: "receiving".into(),
+                error: None,
+                rate: RATE,
+                center: 352_603_125.0,
+                overflows: 0,
+                progress: 0.0,
+                reconnection: (false, 0, 0),
+                input_rate: 0.0,
+                iq_request: None,
+                iq: None,
+                gain: None,
+                source_info: None,
+                frequency_correction: 0.0,
+                invalid_blocks: 0,
+                control: None,
+                control_error: None,
+            }))
+        }
+        fn folder() -> std::path::PathBuf {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            std::env::temp_dir().join(format!(
+                "jr-call-iq-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ))
+        }
+        /// Block `i`: every sample's I is `i` / 1000.
+        fn block(i: usize) -> Vec<Complex32> {
+            vec![
+                Complex32 {
+                    real: i as f32 / 1000.0,
+                    imaginary: 0.0,
+                };
+                BLOCK
+            ]
+        }
+        fn wait_saved(shared: &Arc<Mutex<Shared>>) -> IqCapture {
+            let start = Instant::now();
+            loop {
+                let c = crate::lock(shared).iq.clone().unwrap();
+                if c.state != "saving" {
+                    return c;
+                }
+                assert!(start.elapsed() < Duration::from_secs(10));
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        /// The data's I values, one per block.
+        fn blocks_in(path: &str) -> Vec<usize> {
+            let bytes = std::fs::read(path).unwrap();
+            let data = u32::from_le_bytes(bytes[40..44].try_into().unwrap()) as usize;
+            assert_eq!(data, bytes.len() - 44);
+            bytes[44..]
+                .chunks(4 * BLOCK)
+                .map(|b| {
+                    let i = i16::from_le_bytes([b[0], b[1]]) as f32 / 32767.0;
+                    (i * 1000.0).round() as usize
+                })
+                .collect()
+        }
+
+        #[test]
+        fn a_call_is_saved_from_before_it_was_heard_to_after_it_ended() {
+            let (shared, folder) = (shared(), folder());
+            let mut call = CallIq::new();
+            // 5 s quiet, a 1 s call, 3 s quiet.
+            for i in 0..90 {
+                let calls = (50..60).contains(&i);
+                save_calls(
+                    &mut call,
+                    &block(i),
+                    calls,
+                    &folder,
+                    352_603_125.0,
+                    RATE,
+                    &shared,
+                );
+                if i < 50 {
+                    assert!(!call.writing());
+                    assert!(crate::lock(&shared).iq.is_none());
+                }
+            }
+            assert!(!call.writing());
+            let c = wait_saved(&shared);
+            assert_eq!(c.state, "saved", "{:?}", c.message);
+            assert!(c.auto);
+            assert_eq!(c.message, None);
+            // 3 s before, the call, 2 s after.
+            assert_eq!(blocks_in(&c.path), (20..80).collect::<Vec<_>>());
+            assert!(c.path.contains("-352603125Hz-1000.wav"), "{}", c.path);
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        #[test]
+        fn calls_close_together_share_a_file_and_long_ones_are_cut() {
+            let (shared, folder) = (shared(), folder());
+            let mut call = CallIq::new();
+            // Two calls 1 s apart: one file.
+            for i in 0..90 {
+                let calls = (40..50).contains(&i) || (60..70).contains(&i);
+                save_calls(&mut call, &block(i), calls, &folder, 0.0, RATE, &shared);
+            }
+            let c = wait_saved(&shared);
+            assert_eq!(blocks_in(&c.path), (10..90).collect::<Vec<_>>());
+            // A call longer than the longest file, 10 s at a time: 3 s
+            // from before, then the cap is reached in the 12th piece.
+            for i in 90..120 {
+                call.push(iq_bytes(&block(i)), false, RATE, || unreachable!());
+            }
+            let piece = vec![Complex32::default(); 10 * RATE as usize];
+            let mut steps = Vec::new();
+            for i in 0..14 {
+                steps.push(call.push(iq_bytes(&piece), true, RATE, || {
+                    let path = folder.join(format!("long-{i}.wav"));
+                    let samples = (CALL_IQ_MAX_S * RATE) as u64;
+                    Some(IqWriter::create(path, samples, RATE, shared.clone()).unwrap())
+                }));
+            }
+            let mut expected = vec![CallStep::Opened];
+            expected.extend((1..12).map(|_| CallStep::Wrote));
+            expected[11] = CallStep::Closed(None);
+            // The call goes on in a second file.
+            expected.extend([CallStep::Opened, CallStep::Wrote]);
+            assert_eq!(steps, expected);
+            // (The file is finished on its own thread.)
+            let full = 44 + (CALL_IQ_MAX_S * RATE) as u64 * 4;
+            let start = Instant::now();
+            while std::fs::metadata(folder.join("long-0.wav")).unwrap().len() != full {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(call.writing());
+            call.stop();
+            assert!(!call.writing());
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        #[test]
+        fn nothing_is_kept_beyond_what_comes_before_a_call() {
+            let mut call = CallIq::new();
+            for i in 0..1000 {
+                assert_eq!(
+                    call.push(iq_bytes(&block(i)), false, RATE, || unreachable!()),
+                    CallStep::Kept
+                );
+            }
+            assert_eq!(call.before_samples, (CALL_IQ_BEFORE_S * RATE) as u64);
+        }
+    }
 
     /// Channel id → failures still to inject (errors, then a panic for the
     /// last one when the flag is set).
