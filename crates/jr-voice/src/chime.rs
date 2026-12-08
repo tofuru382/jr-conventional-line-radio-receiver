@@ -48,12 +48,7 @@ impl Default for ChimeDetector {
         let window = (0..WINDOW)
             .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / WINDOW as f32).cos())
             .collect();
-        let twiddles = (0..SIZE / 2)
-            .map(|k| {
-                let a = -2.0 * std::f64::consts::PI * k as f64 / SIZE as f64;
-                (a.cos() as f32, a.sin() as f32)
-            })
-            .collect();
+        let twiddles = twiddles(SIZE);
         Self {
             window,
             past: std::iter::repeat_n(0.0, WINDOW).collect(),
@@ -105,7 +100,7 @@ impl ChimeDetector {
             };
             self.im[i] = 0.0;
         }
-        self.fft();
+        fft(&self.twiddles, &mut self.re, &mut self.im);
         let power: Vec<f32> = (0..SIZE / 2)
             .map(|k| self.re[k] * self.re[k] + self.im[k] * self.im[k])
             .collect();
@@ -157,40 +152,51 @@ impl ChimeDetector {
         let pure = share >= PURE && (2 * k + 3 >= SIZE / 2 || second < power[k] * OVERTONE);
         Some(((k as f32 + offset) * 8000.0 / SIZE as f32, pure))
     }
+}
 
-    /// In-place iterative radix-2 FFT of `re`/`im` (length [`SIZE`]).
-    fn fft(&mut self) {
-        let n = SIZE;
-        let mut j = 0;
-        for i in 1..n {
-            let mut bit = n >> 1;
-            while j & bit != 0 {
-                j ^= bit;
-                bit >>= 1;
-            }
-            j |= bit;
-            if i < j {
-                self.re.swap(i, j);
-                self.im.swap(i, j);
+/// The twiddle factors of a radix-2 FFT of `size` points.
+pub(crate) fn twiddles(size: usize) -> Vec<(f32, f32)> {
+    (0..size / 2)
+        .map(|k| {
+            let a = -2.0 * std::f64::consts::PI * k as f64 / size as f64;
+            (a.cos() as f32, a.sin() as f32)
+        })
+        .collect()
+}
+
+/// In-place iterative radix-2 FFT of `re`/`im` (their length: twice
+/// `twiddles`).
+pub(crate) fn fft(twiddles: &[(f32, f32)], re: &mut [f32], im: &mut [f32]) {
+    let n = re.len();
+    let mut j = 0;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j |= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2;
+    while len <= n {
+        let step = n / len;
+        for start in (0..n).step_by(len) {
+            for k in 0..len / 2 {
+                let (wr, wi) = twiddles[k * step];
+                let (a, b) = (start + k, start + k + len / 2);
+                let tr = re[b] * wr - im[b] * wi;
+                let ti = re[b] * wi + im[b] * wr;
+                re[b] = re[a] - tr;
+                im[b] = im[a] - ti;
+                re[a] += tr;
+                im[a] += ti;
             }
         }
-        let mut len = 2;
-        while len <= n {
-            let step = n / len;
-            for start in (0..n).step_by(len) {
-                for k in 0..len / 2 {
-                    let (wr, wi) = self.twiddles[k * step];
-                    let (a, b) = (start + k, start + k + len / 2);
-                    let tr = self.re[b] * wr - self.im[b] * wi;
-                    let ti = self.re[b] * wi + self.im[b] * wr;
-                    self.re[b] = self.re[a] - tr;
-                    self.im[b] = self.im[a] - ti;
-                    self.re[a] += tr;
-                    self.im[a] += ti;
-                }
-            }
-            len <<= 1;
-        }
+        len <<= 1;
     }
 }
 

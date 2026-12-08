@@ -106,6 +106,12 @@ const CHIME_AHEAD: u64 = 3;
 const CHIME_AFTER: u64 = 7;
 /// The core's frames kept for output.
 const NATIVE_KEEP: usize = 16;
+/// Chimes open a call: held tones within its first 6 s play as chimes.
+/// Later ones are a sound behind the speaker (a warning repeating under
+/// the talk), which [`background::Background`] notches out.
+const OPENING: usize = 150;
+
+mod background;
 
 /// One biquad section (b0, b1, b2, a1, a2) and its state.
 #[derive(Clone, Copy, Default)]
@@ -204,6 +210,7 @@ pub struct Pipeline {
     high_band: HighBand,
     natives: VecDeque<NativeFrame>,
     chimes: crate::chime::ChimeDetector,
+    background: background::Background,
     /// Whether the last frame out was the core's.
     plain: bool,
     features: SourceFeatures,
@@ -248,7 +255,9 @@ impl Pipeline {
             return Err(());
         }
         let observed = self.native.decode(&input.payload)?;
-        let chime = self.chimes.push(&observed.pcm);
+        let opening = self.received < OPENING;
+        let chime = self.chimes.push(&observed.pcm) && opening;
+        self.background.push(&observed.pcm, input.key, !opening);
         if chime {
             for f in self.natives.iter_mut().rev().take(CHIME_BEFORE) {
                 f.chime = true;
@@ -529,6 +538,9 @@ impl Pipeline {
         } else {
             (learned, native)
         };
+        // (Only what plays is notched; the 10 ms crossfade below mixes in
+        // the other as it is.)
+        self.background.apply(&mut chosen, key);
         if plain != self.plain {
             for n in 0..80 {
                 let w = (n + 1) as f32 / 81.0;

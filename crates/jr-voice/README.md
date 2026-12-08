@@ -206,6 +206,18 @@ energy and moves under 0.4 %, or carries 85 % of it with its second harmonic und
 or a third of its frequency, in 8 of the last 12 steps. With the lookahead, the switch
 covers 3 frames before a chime to 7 after, crossfading over the first 10 ms. Outputs
 carry it as `chime`, which the receiver's level control uses.
+Chimes open a call, so only held tones in a stream's first 6 s play as chimes. A held
+sound later in a call is behind the speaker: on recorded D2 calls a chime-like warning
+(789 Hz then 586 Hz, about 0.3 s each, once a second, under the talk; every frame decoded
+without errors, so it was transmitted). [`background.rs`](src/synthesis/background.rs)
+takes it out of what plays: each 40 ms it finds the core's peaks standing 8 dB above
+their surroundings, follows them, and takes one that stays within 8 Hz for 0.2 s, at
+400 Hz or above, with nothing within 15 dB at a half or a third of it (a voice's
+harmonic), and held at the same pitch (±1.5 %) 0.4–3 s before, for the warning; that
+tone and its harmonics are notched (70 Hz wide) until 3 s after it was last held. The
+first one or two notes of each warning still play. On the recorded calls the warning's
+tones went from 14–22 dB above their surroundings to below them; nothing else was
+notched.
 `rendering::set_plain(true)` plays every frame, speech included, from the core.
 Model coefficients are fixed during decoding; only
 per-stream state changes. All coefficients and tables are packaged with the crate;
