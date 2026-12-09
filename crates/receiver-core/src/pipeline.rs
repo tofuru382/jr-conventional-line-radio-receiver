@@ -182,6 +182,8 @@ pub struct Pipeline {
     origin: Option<u64>,
     last_offset: Option<u64>,
     last_speech: Option<u64>,
+    // The last frame handed to the voice decoder, decoded or not.
+    last_voice_frame: Option<u64>,
     segment_samples: u64,
     // Segment sample count until which the alternate detector keeps running
     // after the last frame lock.
@@ -224,6 +226,7 @@ impl Pipeline {
             origin: None,
             last_offset: None,
             last_speech: None,
+            last_voice_frame: None,
             segment_samples: 0,
             alternate_until: 0,
             input_checked: false,
@@ -283,6 +286,7 @@ impl Pipeline {
         self.origin = None;
         self.last_offset = None;
         self.last_speech = None;
+        self.last_voice_frame = None;
         self.segment_samples = 0;
         self.alternate_until = 0;
         self.quiet.active_at = 0;
@@ -456,6 +460,7 @@ impl Pipeline {
             self.data.reset_assembly();
             self.origin = None;
             self.last_speech = None;
+            self.last_voice_frame = None;
             self.status.epoch += 1;
         }
         let origin = *self.origin.get_or_insert(frame.bit_offset);
@@ -481,6 +486,7 @@ impl Pipeline {
         // ones in deep fades too (up to 20 corrected bits behind CRC-8 and
         // the 64-bit re-encoded tail): they are most of what SOVA adds.
         self.voice.push(index, payload)?;
+        self.last_voice_frame = Some(frame.bit_offset);
         let info = data.map(|(info, _)| info);
         let messages = self.data.decode_with(&frame, data);
         for message in messages.iter().cloned() {
@@ -538,12 +544,20 @@ impl Pipeline {
     // Drain the 160 ms synthesis lookahead after 100 ms without voice. This
     // does not end the inferred call: the monitor allows a full second of loss.
     fn flush_idle(&mut self, bit_offset: u64) -> Result<Vec<Audio>, String> {
+        use jr_conventional_voice::plc;
         // Concealed slots (up to plc::frames()) must not count as silence.
-        let idle = 960.max((jr_conventional_voice::plc::frames() as u64 + 1) * 384 + 192);
-        if self
-            .last_speech
-            .is_some_and(|last| bit_offset.saturating_sub(last) >= idle)
-        {
+        let idle = 960.max((plc::frames() as u64 + 1) * 384 + 192);
+        // While undecodable frames keep arriving (a fade), the decoder rides
+        // through up to plc::bridge() of them before restarting; once frames
+        // stop arriving (the transmission ended) the tail drains as before.
+        let bridged = idle.max((plc::bridge() as u64 + 1) * 384 + 192);
+        let frames_arriving = self
+            .last_voice_frame
+            .is_some_and(|last| bit_offset.saturating_sub(last) < idle);
+        if self.last_speech.is_some_and(|last| {
+            let quiet = bit_offset.saturating_sub(last);
+            quiet >= if frames_arriving { bridged } else { idle }
+        }) {
             self.voice.flush()?;
             let audio = self.drain();
             self.voice = Voice::default();
@@ -653,4 +667,69 @@ pub fn validate_channels(channels: &[ChannelConfig], rate: f64, center: f64) -> 
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod bridge_tests {
+    use super::*;
+    use crate::{data::Format, frame::Frame, voice_frame};
+
+    fn pipeline() -> Pipeline {
+        let config = ChannelConfig {
+            id: "t".into(),
+            label: "t".into(),
+            frequency_hz: 352_603_125.0,
+            format: Format::Slotted,
+        };
+        Pipeline::new(config, 240_000.0, 352_603_125.0).unwrap()
+    }
+    fn frame(slot: u64, decodable: bool) -> Frame {
+        let mut payload = [0u8; 20];
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(53) ^ (slot as u8 / 4);
+        }
+        payload[19] &= 0x3f;
+        let mut received = voice_frame::encode(&payload, false);
+        if !decodable {
+            received.iter_mut().for_each(|b| *b ^= 0x5a);
+        }
+        Frame {
+            bit_offset: 384 * slot,
+            sync_matched: true,
+            marker_errors: 0,
+            received,
+            confidence: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_fade_within_the_bridge_keeps_one_decoder_and_every_slot() {
+        let mut p = pipeline();
+        let mut audio = Vec::new();
+        for slot in 0..30 {
+            // Slots 10..18 arrive but do not decode, as in a deep fade.
+            let decodable = !(10..18).contains(&slot);
+            audio.extend(p.frame(&frame(slot, decodable)).unwrap());
+        }
+        audio.extend(p.flush().unwrap());
+        // Slots 14..18 are bridged in silence and not output; every other
+        // slot comes from the one decoder (a restart would lose 13..18 and
+        // fade in again).
+        let indices: Vec<u32> = audio.iter().map(|a| a.index).collect();
+        assert_eq!(indices, (0..14).chain(18..30).collect::<Vec<u32>>());
+        assert!(audio.iter().all(|a| a.epoch == audio[0].epoch));
+    }
+
+    #[test]
+    fn the_tail_drains_as_soon_as_frames_stop_arriving() {
+        let mut p = pipeline();
+        let mut audio = Vec::new();
+        for slot in 0..10 {
+            audio.extend(p.frame(&frame(slot, true)).unwrap());
+        }
+        assert!(audio.len() < 10, "synthesis looks ahead");
+        // No frames at all for 1728 bits (4.5 frames): drained, as before.
+        audio.extend(p.flush_idle(384 * 9 + 1728).unwrap());
+        assert_eq!(audio.len(), 10);
+    }
 }

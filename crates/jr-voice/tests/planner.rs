@@ -116,7 +116,8 @@ fn missing_only_stream_has_no_output() {
 }
 
 #[test]
-fn concealment_stops_after_three_slots_and_resumes_after_a_received_frame() {
+fn concealment_rides_through_short_runs_and_resumes_after_a_received_frame() {
+    // Three audible concealments, then silent ones up to plc::bridge().
     let events = [
         (0, Some(payload(0))),
         (1, None),
@@ -127,5 +128,18 @@ fn concealment_stops_after_three_slots_and_resumes_after_a_received_frame() {
         (6, None),
         (7, Some(payload(2))),
     ];
-    assert_eq!(decode_indices(&events), [0, 1, 2, 3, 5, 6, 7]);
+    assert_eq!(decode_indices(&events), [0, 1, 2, 3, 4, 5, 6, 7]);
+}
+
+#[test]
+fn concealment_stops_after_the_bridge_and_resumes_after_a_received_frame() {
+    let bridge = jr_conventional_voice::plc::bridge();
+    let mut events = vec![(0, Some(payload(0)))];
+    events.extend((1..=bridge + 1).map(|i| (i, None)));
+    events.push((bridge + 2, Some(payload(1))));
+    // Three audible concealments and a fade (slots 1..=4); the silent
+    // bridged slots are not output, and the run outlasts the bridge.
+    let mut expected: Vec<u32> = (0..=4).collect();
+    expected.push(bridge + 2);
+    assert_eq!(decode_indices(&events), expected);
 }

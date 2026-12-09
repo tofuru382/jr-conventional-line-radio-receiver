@@ -29,6 +29,22 @@ pub mod plc {
     pub fn set(frames: u32) {
         FRAMES.store(frames, Ordering::Relaxed);
     }
+    /// Twelve (480 ms): with crates/jr-voice/examples/burst_bench.rs, the
+    /// 7 frames after a run of 4 to 14 lost frames reach 18–21 dB segmental
+    /// SNR (2.1–2.6 dB log-spectral distance) when the decoder rides through
+    /// the run, against 10–11 dB (3.2–3.6 dB) when it restarts after
+    /// [`frames`]; runs longer than the bridge still restart.
+    static BRIDGE: AtomicU32 = AtomicU32::new(12);
+    /// Longest run of undecodable frames the decoder rides through without
+    /// restarting: past [`frames`], the repeated payload keeps the speech
+    /// state warm but plays silently. Longer runs restart the decoder.
+    pub fn bridge() -> u32 {
+        BRIDGE.load(Ordering::Relaxed).max(frames())
+    }
+    /// Evaluation only: change [`bridge`] (process-wide).
+    pub fn set_bridge(frames: u32) {
+        BRIDGE.store(frames, Ordering::Relaxed);
+    }
 }
 mod source_features;
 mod stream;

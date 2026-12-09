@@ -105,7 +105,7 @@ impl VoiceStream {
         };
         match (self.last_payload, last) {
             (Some(payload), Some(last))
-                if self.concealed < crate::plc::frames() && index as u64 == last as u64 + 1 =>
+                if self.concealed < crate::plc::bridge() && index as u64 == last as u64 + 1 =>
             {
                 self.concealed += 1;
                 // Mark by output index, not arrival order: synthesis looks ahead.
@@ -265,9 +265,14 @@ impl VoiceStream {
         }
         self.previous_loss = loss != 0;
         self.previous_pcm = Some(frame);
+        self.synthesized = self.synthesized.wrapping_add(1);
+        // Slots bridged in silence keep the decoder warm but are not output:
+        // playback and recordings see the gap (and count it) as before.
+        if silent(loss) {
+            return Ok(());
+        }
         self.output[(self.output_head + self.output_count) % self.output.len()] = frame;
         self.output_count += 1;
-        self.synthesized = self.synthesized.wrapping_add(1);
         self.emitted = self.emitted.wrapping_add(1);
         Ok(())
     }
@@ -300,16 +305,33 @@ fn pitch_period(pcm: &Pcm) -> Option<usize> {
     period
 }
 
+/// Whether a concealed slot is past the audible concealment and its fade.
+fn silent(loss: u32) -> bool {
+    let audible = crate::plc::frames();
+    loss > audible + u32::from(audible > 0)
+}
+
 /// Repeated-payload PLC stays in the decoder's normal state machine. Apply
 /// attenuation and a short pitch-aware overlap only to marked loss slots and
 /// their immediate recovery; clean frames and discontinuous calls stay intact.
 fn repair_boundary(pcm: &mut Pcm, previous: Option<&Pcm>, loss: u32) {
-    let (start, end) = match loss {
-        0 => (1.0, 1.0),
+    let fade = |n: u32| match n {
         1 => (1.0, 0.82),
         2 => (0.82, 0.55),
         3 => (0.55, 0.24),
         _ => (0.24, 0.0),
+    };
+    let audible = crate::plc::frames();
+    let (start, end) = if loss == 0 {
+        (1.0, 1.0)
+    } else if loss <= audible {
+        fade(loss)
+    } else if loss == audible + 1 && audible > 0 {
+        // Out of the last audible level, then silence.
+        (fade(audible).1, 0.0)
+    } else {
+        // Bridged slots past the audible concealment stay silent.
+        (0.0, 0.0)
     };
     let period = previous.and_then(pitch_period);
     for (i, sample) in pcm.iter_mut().enumerate() {
@@ -381,5 +403,59 @@ mod plc_tests {
     #[test]
     fn silence_has_no_pitch() {
         assert_eq!(pitch_period(&[0; 320]), None);
+    }
+}
+
+#[cfg(test)]
+mod bridge_tests {
+    use super::*;
+
+    fn payload(seed: u8) -> Payload {
+        let mut p = [0u8; 20];
+        for (i, b) in p.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(29).wrapping_add(seed);
+        }
+        p[19] &= 0x3f;
+        p
+    }
+
+    fn run(losses: std::ops::Range<u32>) -> Vec<Output> {
+        let mut stream = VoiceStream::default();
+        let mut out = Vec::new();
+        for index in 0..40 {
+            if losses.contains(&index) {
+                stream.conceal(index).unwrap();
+            } else {
+                stream.push(index, payload(index as u8 / 4)).unwrap();
+            }
+            while let Some(o) = stream.read() {
+                out.push(o);
+            }
+        }
+        stream.flush().unwrap();
+        while let Some(o) = stream.read() {
+            out.push(o);
+        }
+        out
+    }
+
+    #[test]
+    fn a_run_within_the_bridge_is_bridged_without_a_restart() {
+        // Losses 10..18: three audible concealments and a fade (10..14),
+        // then silent slots that are not output.
+        let out = run(10..18);
+        let indices: Vec<u32> = out.iter().map(|o| o.index).collect();
+        let expected: Vec<u32> = (0..14).chain(18..40).collect();
+        assert_eq!(indices, expected);
+        assert_eq!(out[13].pcm[319], 0, "the fade ends in silence");
+        // The decoder did not restart: no fade-in after the gap.
+        assert!(out[14].pcm.iter().take(40).any(|&x| x != 0));
+    }
+
+    #[test]
+    fn a_run_longer_than_the_bridge_restarts() {
+        let out = run(10..10 + crate::plc::bridge() + 2);
+        // The slots past the bridge are not synthesized at all.
+        assert!(out.len() < 40);
     }
 }
