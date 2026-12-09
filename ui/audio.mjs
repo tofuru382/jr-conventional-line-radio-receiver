@@ -25,14 +25,14 @@ const MAX_BUFFER_SECONDS = 1.5;
 // Chimes (flagged per 10 ms in `tone` by the voice decoder, which plays them
 // as the CELP core decodes them, and from their first instant) do not count
 // as the speaker, and are never raised above their decoded level nor turned
-// down as background: each note is turned down at once so that it plays at
-// about −20 dBFS at most (from its loudest 100 ms, so a loud note does not
-// bury the quieter ones after it), and fades as decoded below that.
+// down as background: a chime is turned down once, as it gets loud, so that
+// its loudest plays at about −20 dBFS at most, and keeps its decoded levels
+// and fade below that.
 // Radio transmissions are short and each may be another speaker, so speech
 // after a pause is measured afresh: from the loudest of its first 200 ms of
-// speech, and not raised above unity before three blocks of it (a quiet
-// first instant would otherwise blast what follows). Recordings are not
-// affected.
+// speech, and not raised above unity during them (a quiet first instant, or
+// the rising start of a chime before it is known to be one, would
+// otherwise blast what follows). Recordings are not affected.
 const BLOCK = 160; // 20 ms
 const TARGET = 0.17; // the speaker's level after leveling, about −15 dBFS
 const GATE = 0.01; // about −40 dBFS: silence, hiss or murmur between words below
@@ -54,8 +54,11 @@ const CLOSE = 0.15; // over about 130 ms, and back up at once.
 const HEARD = 0.5; // speech probability: speech at or above
 const NOT_HEARD = 0.3; // no speech below
 const NOT_HEARD_DEPTH = 0.4; // no speech: turned down by 8 dB
-const CHIME_LEVEL = 0.1; // a chime note at most about −20 dBFS…
-const CHIME_NOTE_BLOCKS = 5; // …from its loudest 100 ms
+// A chime is turned down once, its loudest so far to about −20 dBFS, and
+// never back up while it lasts: its notes keep their decoded levels and fade
+// as decoded (turned down note by note and back up between them, it swelled
+// like a volume slider moved up and down).
+const CHIME_LEVEL = 0.1;
 const PAUSE_BLOCKS = 30; // 0.6 s without speech: next speech is new
 const FRESH_BLOCKS = 10; // re-measure it quickly for 200 ms
 function softLimit(x) {
@@ -69,7 +72,7 @@ export class Leveler {
   gain = 1;
   expand = 1;
   below = 0;
-  chimeRecent = [];
+  chimePeak = 0;
   quiet = PAUSE_BLOCKS;
   fresh = 0;
   /**
@@ -100,16 +103,14 @@ export class Leveler {
           this.gain = 1;
           this.expand = 1;
           this.below = 0;
-          this.chimeRecent = [];
+          this.chimePeak = 0;
           this.recent = [];
         }
         this.quiet = 0;
       } else this.quiet++;
       const chime = !!tones && tones.slice(start / 80, Math.ceil(end / 80)).some(Boolean);
-      if (chime) {
-        this.chimeRecent.push(rms);
-        if (this.chimeRecent.length > CHIME_NOTE_BLOCKS) this.chimeRecent.shift();
-      } else this.chimeRecent = [];
+      const chimeStarts = chime && this.chimePeak === 0;
+      this.chimePeak = chime ? Math.max(this.chimePeak, rms) : 0;
       const said =
         !chime && (probability === null ? voiced : voiced && probability >= HEARD);
       this.recent.push(said ? rms : 0);
@@ -125,7 +126,7 @@ export class Leveler {
           ? voiced && (this.fresh > 0 || rms > this.level * SPEECH)
           : said);
       // New speech: not raised before 3 blocks of it.
-      const unity = this.fresh > 0 && loudest.length < 3;
+      const unity = this.fresh > 0;
       const wanted = Math.min(
         unity ? 1 : heard ? MAX_GAIN_HEARD : MAX_GAIN,
         Math.max(MIN_GAIN, TARGET / Math.max(this.level, GATE)),
@@ -138,13 +139,13 @@ export class Leveler {
           : speaking
             ? this.gain + (wanted - this.gain) * (this.fresh > 0 ? RISE : UP)
             : this.gain;
-      // A chime: at most unity, and its note at most CHIME_LEVEL; down from
-      // the start of the block (a note's onset hides the step), back up as
-      // fast as speech starts.
+      // A chime: at most unity, its loudest at most CHIME_LEVEL; set as it
+      // starts, down from the start of a block (a note's onset hides the
+      // step), never back up until it ends.
       if (chime) {
-        const cap = Math.min(1, CHIME_LEVEL / Math.max(...this.chimeRecent, 1e-9));
-        if (cap < this.gain) this.gain = cap;
-        next = this.gain + (cap - this.gain) * RISE;
+        const cap = Math.min(1, CHIME_LEVEL / Math.max(this.chimePeak, 1e-9));
+        if (chimeStarts || cap < this.gain) this.gain = cap;
+        next = this.gain;
       }
       if (voiced && !chime && this.fresh > 0) this.fresh--;
       // Background: well below the speaker for a while (or, with the

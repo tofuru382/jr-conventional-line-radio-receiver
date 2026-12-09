@@ -728,14 +728,14 @@ test("volume leveling is remembered and raises quiet live audio", async (t) => {
   await app.poll();
   assert.deepEqual(app.playback.slice(-1), [600 / 32768]);
   // Turned on (here from the compact view): later frames play louder (after
-  // the first 60 ms of the speech, which are measured first).
+  // the first 200 ms of the speech, which are measured first).
   $("quick-level").checked = true;
   $("quick-level").dispatchEvent(new app.w.Event("change"));
   assert.equal($("auto-level").checked, true);
   assert.equal(app.w.localStorage.getItem("jr-clrr.level"), "on");
   app.setSnapshot({
     status: { ...status(), selected_channel: id },
-    audio: [quiet(2), quiet(3), quiet(4)],
+    audio: [2, 3, 4, 5, 6, 7, 8, 9].map(quiet),
   });
   await app.poll();
   assert.ok(app.playback.at(-1) > (600 / 32768) * 2);

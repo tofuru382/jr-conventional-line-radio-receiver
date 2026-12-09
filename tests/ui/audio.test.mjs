@@ -234,7 +234,7 @@ test("leveler is not thrown by a short loud burst", () => {
   assert.ok(rms(after.slice(800)) > rms(toneAt(0.05, 3200)) * raised * 0.9);
 });
 
-test("each chime note plays at −20 dBFS at most, never raised, a loud one burying none", () => {
+test("a chime is turned down once and keeps its own levels", () => {
   const per = (len) => Math.ceil(len / 80);
   const block = (x, b) => rms(x.slice(b * 160, b * 160 + 160));
   // A loud note (about −9 dBFS), then a quieter one (−29 dBFS), then a
@@ -246,11 +246,14 @@ test("each chime note plays at −20 dBFS at most, never raised, a loud one bury
   const out = new Leveler().process(input, Array(per(input.length)).fill(0.9), Array(per(input.length)).fill(true));
   for (let b = 1; b < input.length / 160; b++)
     assert.ok(block(out, b) <= 0.1 * 1.02, `block ${b}: ${block(out, b)}`);
-  // The quieter note plays as decoded once the loud one is 100 ms behind.
-  assert.ok(rms(out.slice(3200 + 1600, 6400)) >= rms(quiet.slice(1600)) * 0.99);
-  // The bell below −20 dBFS fades as decoded.
-  const tail = 6400 + 4800;
-  assert.ok(Math.abs(rms(out.slice(tail)) - rms(input.slice(tail))) < 0.02 * rms(input.slice(tail)));
+  // The loud note set it (0.1 over its RMS): the quieter note and the bell
+  // keep their decoded levels against it, no swell.
+  const held = 0.1 / rms(loud);
+  assert.ok(Math.abs(rms(out.slice(4000, 6400)) / (rms(quiet.slice(800)) * held) - 1) < 0.03);
+  for (let at = 6400; at < input.length - 800; at += 800) {
+    const ratio = rms(out.slice(at, at + 800)) / (rms(input.slice(at, at + 800)) * held);
+    assert.ok(Math.abs(ratio - 1) < 0.03, `at ${at}: ${ratio}`);
+  }
   // Quiet speech after the chime: leveled as speech.
   const l = new Leveler();
   l.process(bell, Array(per(8000)).fill(0.9), Array(per(8000)).fill(true));
