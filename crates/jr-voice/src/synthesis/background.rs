@@ -9,7 +9,7 @@
 //! that stays within one bin (8 Hz) for 0.2 s is a held tone. A voice
 //! rarely holds a pitch that exactly, but a held vowel can, so a held tone
 //! is taken for the warning only when it was held at the same pitch (±1.5
-//! %) before, ending 0.4–3 s earlier, and at 400 Hz or above (voices'
+//! %) before, ending 0.4–2 s earlier, and at 400 Hz or above (voices'
 //! fundamentals and low harmonics hold the longest) with nothing within 15
 //! dB at a half or a third of it (a voice's harmonic; a flat-voiced
 //! speaker's third harmonic did recur at 469 Hz). From then on that
@@ -37,8 +37,10 @@ const HIGHEST_HZ: f32 = 3_800.0;
 const SUBHARMONIC_DB: f32 = 15.0;
 /// The same tone within this fraction.
 const SAME: f32 = 0.015;
-/// A recurrence: the earlier hold ended this many frames before (0.4–3 s).
-const GAP: (u64, u64) = (10, 75);
+/// A recurrence: the earlier hold ended this many frames before (0.4–2 s:
+/// the warning's notes come back after 0.7 s; a broadcast repeats its
+/// opening chime after 2.8 s or more).
+const GAP: (u64, u64) = (10, 50);
 /// Notched until 3 s after last held.
 const HOLD: u64 = 75;
 /// Notch width (−3 dB), Hz (the codec wobbles a tone by about ±30 Hz).
@@ -91,9 +93,8 @@ impl Default for Background {
 }
 
 impl Background {
-    /// Looks at the core's frame `key` (after the call's opening, `listen`;
-    /// before it only the history is kept, chimes play there).
-    pub(super) fn push(&mut self, pcm: &Pcm, key: u64, listen: bool) {
+    /// Looks at the core's frame `key`.
+    pub(super) fn push(&mut self, pcm: &Pcm, key: u64) {
         for &s in pcm {
             self.past.pop_front();
             self.past.push_back(s as f32 / 32768.0);
@@ -149,9 +150,6 @@ impl Background {
         while self.ended.front().is_some_and(|e| e.1 + GAP.1 < key) {
             self.ended.pop_front();
         }
-        if !listen {
-            return;
-        }
         for r in &self.runs {
             let hz = r.bin as f32 * BIN_HZ;
             let held = key + 1 - r.start;
@@ -182,6 +180,12 @@ impl Background {
                 self.tones.push((hz, r.start.saturating_sub(1), key + HOLD));
             }
         }
+    }
+
+    /// Whether a recurring tone is being notched (then held tones are the
+    /// warning, not chimes).
+    pub(super) fn notching(&self, key: u64) -> bool {
+        self.tones.iter().any(|t| t.1 <= key && t.2 >= key)
     }
 
     /// Notches the tones out of frame `key` as it plays.
@@ -297,7 +301,7 @@ mod tests {
         let mut b = Background::default();
         let mut out = Vec::new();
         for (key, f) in frames(6.0, warning).iter().enumerate() {
-            b.push(f, key as u64, true);
+            b.push(f, key as u64);
             let mut pcm = *f;
             b.apply(&mut pcm, key as u64);
             out.extend(pcm);
@@ -335,17 +339,29 @@ mod tests {
                 }
         });
         for (key, f) in voice.iter().enumerate() {
-            b.push(f, key as u64, true);
+            b.push(f, key as u64);
         }
         assert!(b.notched().is_empty(), "{:?}", b.notched());
     }
 
     #[test]
-    fn nothing_is_notched_during_the_opening() {
+    fn a_chime_repeated_after_a_pause_is_not_taken_for_the_warning() {
+        // A melody (0.45 s notes), then again 4.6 s later.
+        let melody = |t: f64| {
+            let t = if t >= 4.6 { t - 4.6 } else { t };
+            let hz = match (t / 0.45) as usize {
+                0 => 440.0,
+                1 => 494.0,
+                2 => 659.0,
+                3..=5 => 880.0,
+                _ => return 0.0,
+            };
+            8000.0 * sine(hz, t)
+        };
         let mut b = Background::default();
-        for (key, f) in frames(4.0, warning).iter().enumerate() {
-            b.push(f, key as u64, false);
+        for (key, f) in frames(8.0, melody).iter().enumerate() {
+            b.push(f, key as u64);
         }
-        assert!(b.notched().is_empty());
+        assert!(b.notched().is_empty(), "{:?}", b.notched());
     }
 }

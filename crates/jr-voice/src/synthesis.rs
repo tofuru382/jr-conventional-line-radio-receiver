@@ -106,12 +106,19 @@ const CHIME_AHEAD: u64 = 3;
 const CHIME_AFTER: u64 = 7;
 /// The core's frames kept for output.
 const NATIVE_KEEP: usize = 16;
-/// Chimes open a call: held tones within its first 6 s play as chimes.
-/// Later ones are a sound behind the speaker (a warning repeating under
-/// the talk), which [`background::Background`] notches out.
-const OPENING: usize = 150;
-
+/// Frames in a row a tone must hold to be a chime (120 ms).
+const CHIME_CONFIRM: usize = 3;
+/// Chimes come before the talk: once [`SPOKEN`] of sound that is not a
+/// held tone has played in a stream, held tones are a sound behind the
+/// speaker (a held vowel taken for a tone, or a warning repeating under the
+/// talk, which [`background::Background`] notches out), not chimes. (A
+/// broadcast may chime twice before it speaks.)
 mod background;
+/// 1.5 s (frames) of sound…
+const SPOKEN: usize = 38;
+/// …louder than this (RMS, about −45 dBFS; a quiet channel decodes near
+/// −80 dBFS).
+const SOUND: f64 = 180.0;
 
 /// One biquad section (b0, b1, b2, a1, a2) and its state.
 #[derive(Clone, Copy, Default)]
@@ -207,6 +214,10 @@ impl HighBand {
 #[derive(Default)]
 pub struct Pipeline {
     native: Native,
+    /// Frames in a row with a held tone.
+    tone_frames: usize,
+    /// Frames of sound that was not a held tone (see [`SPOKEN`]).
+    spoken: usize,
     high_band: HighBand,
     natives: VecDeque<NativeFrame>,
     chimes: crate::chime::ChimeDetector,
@@ -255,11 +266,32 @@ impl Pipeline {
             return Err(());
         }
         let observed = self.native.decode(&input.payload)?;
-        let opening = self.received < OPENING;
-        let chime = self.chimes.push(&observed.pcm) && opening;
-        self.background.push(&observed.pcm, input.key, !opening);
+        let held = self.chimes.push(&observed.pcm);
+        self.background.push(&observed.pcm, input.key);
+        // A held vowel can pass for a tone for a frame or two; a chime's
+        // note holds on (the frames before are marked when it is sure).
+        self.tone_frames = if held { self.tone_frames + 1 } else { 0 };
+        let chime = self.tone_frames >= CHIME_CONFIRM
+            && self.spoken < SPOKEN
+            && !self.background.notching(input.key);
+        let rms = (observed
+            .pcm
+            .iter()
+            .map(|&v| (v as f64).powi(2))
+            .sum::<f64>()
+            / 320.0)
+            .sqrt();
+        let in_chime = self.natives.back().is_some_and(|f| f.chime);
+        if !held && !in_chime && rms > SOUND {
+            self.spoken += 1;
+        }
         if chime {
-            for f in self.natives.iter_mut().rev().take(CHIME_BEFORE) {
+            for f in self
+                .natives
+                .iter_mut()
+                .rev()
+                .take(CHIME_BEFORE + CHIME_CONFIRM - 1)
+            {
                 f.chime = true;
             }
         }
