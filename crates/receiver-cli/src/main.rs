@@ -56,8 +56,10 @@ fn denoise_wave(input: &str, output: &str) -> Result<()> {
         return Err("expected a recorded call: 8 kHz mono PCM16".into());
     }
     let mut pcm: Vec<i16> = bytes[data]
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| i16::from_le_bytes(b))
         .collect();
     let mut denoiser = receiver_core::denoise::Denoiser::default();
     for frame in pcm.chunks_mut(320) {
