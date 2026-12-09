@@ -454,8 +454,10 @@ fn bit_at(bytes: &[u8; 48], i: usize) -> u8 {
     (bytes[i / 8] >> (7 - i % 8)) & 1
 }
 /// One frame from two detectors' frames at the same alignment: each bit from
-/// the more reliable detector, its reliability the margin over the other
-/// (agreeing bits keep the larger). Needs soft decisions from both.
+/// the more reliable detector, its reliability the margin over the other.
+/// Agreeing bits add their reliabilities (saturating at 255), as log-likelihood
+/// ratios do, or with [`crate::tuning::COMBINE_SUM`] off keep the larger.
+/// Needs soft decisions from both.
 pub fn combine(primary: &Frame, alternate: &Frame) -> Option<Frame> {
     if primary.bit_offset != alternate.bit_offset
         || primary.confidence.len() != 384
@@ -463,13 +465,21 @@ pub fn combine(primary: &Frame, alternate: &Frame) -> Option<Frame> {
     {
         return None;
     }
+    let sum = crate::tuning::on(crate::tuning::COMBINE_SUM);
     let mut out = primary.clone();
     out.received = [0; 48];
     for i in 0..384 {
         let (bp, ba) = (bit_at(&primary.received, i), bit_at(&alternate.received, i));
         let (cp, ca) = (primary.confidence[i], alternate.confidence[i]);
         let (bit, confidence) = if bp == ba {
-            (bp, cp.max(ca))
+            (
+                bp,
+                if sum {
+                    cp.saturating_add(ca)
+                } else {
+                    cp.max(ca)
+                },
+            )
         } else if cp >= ca {
             (bp, cp - ca)
         } else {

@@ -857,6 +857,8 @@ pub fn parse_features(value: &str) -> Result<u32, String> {
             "conservative-erasures" => CONSERVATIVE_ERASURES,
             "channelizer" => CHANNELIZER,
             "quiet-channels" => QUIET_CHANNELS,
+            "combine-sum" => COMBINE_SUM,
+            "list-viterbi" => LIST_VITERBI,
             other => return Err(format!("unknown feature {other}")),
         })
     };

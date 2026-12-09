@@ -115,12 +115,28 @@ fn viterbi(received: &[u8; 176]) -> [u8; 94] {
 }
 /// Viterbi decoding with per-bit weights: a disagreeing coded bit costs its
 /// reliability, so erased bits (weight 0) carry no evidence.
+#[cfg(test)]
 fn soft_viterbi(received: &[u8; 176], weights: &[u8; 176]) -> [u8; 94] {
+    soft_viterbi_list(received, weights, 0)[0]
+}
+/// [`soft_viterbi`]'s best path first, then up to `alternatives` runner-up
+/// paths, closest first. Each runner-up leaves the best path once: at the
+/// trellis node where the losing branch came closest, it takes that branch and
+/// follows the branch's own survivor back to the start. Its extra cost over
+/// the best path is exactly that node's margin, so these are the paths a list
+/// Viterbi decoder ranks next whenever they diverge from the best path once.
+fn soft_viterbi_list(
+    received: &[u8; 176],
+    weights: &[u8; 176],
+    alternatives: usize,
+) -> Vec<[u8; 94]> {
     const UNREACHED: u32 = u32::MAX / 4;
     let mut costs = [UNREACHED; 256];
     costs[0] = 0;
     let mut next = [0u32; 256];
     let mut survivors = [[0u8; 32]; 94];
+    // Per node, how much more the losing branch cost (only kept when needed).
+    let mut margins = vec![[0u32; 256]; if alternatives > 0 { 94 } else { 0 }];
     for t in 0..94 {
         let punctured = COORDINATES[2 * t] == 255;
         let a = received[COORDINATES[2 * t + 1]];
@@ -139,31 +155,71 @@ fn soft_viterbi(received: &[u8; 176], weights: &[u8; 176]) -> [u8; 94] {
                 (parity(symbol & 0x11d) ^ a) as u32 * wa + (parity(symbol & 0x1af) ^ b) as u32 * wb;
             let complement = wa + wb - distance;
             let (left, right) = (costs[prior], costs[prior + 128]);
-            next[2 * prior] = (left + distance).min(right + complement);
-            next[2 * prior + 1] = (left + complement).min(right + distance);
+            // Into state 2·prior (input 0) and 2·prior + 1 (input 1), from
+            // the predecessor whose top bit is 0 (left) or 1 (right).
+            let (zero_left, zero_right) = (left + distance, right + complement);
+            let (one_left, one_right) = (left + complement, right + distance);
+            next[2 * prior] = zero_left.min(zero_right);
+            next[2 * prior + 1] = one_left.min(one_right);
             set(
                 &mut survivors[t],
                 2 * prior,
-                u8::from(right + complement < left + distance),
+                u8::from(zero_right < zero_left),
             );
             set(
                 &mut survivors[t],
                 2 * prior + 1,
-                u8::from(right + distance < left + complement),
+                u8::from(one_right < one_left),
             );
+            if let Some(m) = margins.get_mut(t) {
+                m[2 * prior] = zero_left.abs_diff(zero_right);
+                m[2 * prior + 1] = one_left.abs_diff(one_right);
+            }
         }
         let floor = *next.iter().min().unwrap_or(&0);
         for (c, n) in costs.iter_mut().zip(&next) {
             *c = (n - floor).min(UNREACHED);
         }
     }
+    let predecessor = |t: usize, state: usize, winner: bool| {
+        let from_right = bit(&survivors[t], state) == u8::from(winner);
+        (state >> 1) | (usize::from(from_right) << 7)
+    };
+    // The tail bits return the encoder to state 0.
+    let mut states = [0usize; 94];
+    let mut best = [0; 94];
     let mut state = 0;
-    let mut r = [0; 94];
     for t in (0..94).rev() {
-        r[t] = (state & 1) as u8;
-        state = (state >> 1) | ((bit(&survivors[t], state) as usize) << 7);
+        states[t] = state;
+        best[t] = (state & 1) as u8;
+        state = predecessor(t, state, true);
     }
-    r
+    let mut paths = vec![best];
+    if alternatives == 0 {
+        return paths;
+    }
+    // A margin near UNREACHED means the losing branch came from a state the
+    // encoder cannot have been in (the first steps after state 0).
+    let mut divergences: Vec<(u32, usize)> = (1..94)
+        .map(|t| (margins[t][states[t]], t))
+        .filter(|&(margin, _)| margin < UNREACHED / 2)
+        .collect();
+    divergences.sort_unstable();
+    for &(_, t) in &divergences {
+        if paths.len() > alternatives {
+            break;
+        }
+        let mut path = best;
+        let mut state = predecessor(t, states[t], false);
+        for u in (0..t).rev() {
+            path[u] = (state & 1) as u8;
+            state = predecessor(u, state, true);
+        }
+        if state == 0 && !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    paths
 }
 /// Reliability of each descrambled word bit (LSB-first index) from the
 /// envelope's per-bit confidence (MSB-first).
@@ -303,6 +359,17 @@ const SOFT_DISTANCE: u16 = 24;
 /// channel) at about one false 40 ms frame per 7,500 in weak fading signals.
 const SOFT_DISTANCE_WEIGHTED: u16 = 20;
 const SOFT_WEIGHT_LIMIT: u32 = 1500;
+/// With [`crate::tuning::LIST_VITERBI`]: runner-up paths tried after the best
+/// one fails, and the stricter limits they are held to. Each extra path is
+/// one more chance for a damaged frame to pass the CRC-8 by luck, so they
+/// must sit closer to what was received than the best path has to. In
+/// crates/demod-eval (40 Hz Rayleigh fading, Es/N0 10 to 16 dB, 24 seeds,
+/// 38,400 frames) these limits accepted 0.25 to 0.4 points more frames with
+/// the same 17 undetected errors as without runner-ups; 16 bits and 1100
+/// gained 0.7 to 1.2 points but let 7 more wrong frames through.
+const LIST_PATHS: usize = 3;
+const LIST_DISTANCE: u16 = 12;
+const LIST_WEIGHT_LIMIT: u32 = 800;
 
 /// [`decode`], then, if that fails and per-bit reliabilities are available,
 /// soft-decision Viterbi decoding and errors-and-erasures repair of the
@@ -324,7 +391,8 @@ pub fn decode_soft_only(envelope: &[u8; 48], confidence: &[u8]) -> Option<Speech
         weights[2 * i] = reliability[40 + i];
         weights[2 * i + 1] = reliability[168 + i];
     }
-    let decoded = soft_viterbi(&received, &weights);
+    let list = crate::tuning::on(crate::tuning::LIST_VITERBI);
+    let paths = soft_viterbi_list(&received, &weights, if list { LIST_PATHS } else { 0 });
     // Tail bytes 28..42 from least to most reliable.
     let mut order: Vec<usize> = (0..14).collect();
     order.sort_by_key(|&b| {
@@ -345,26 +413,35 @@ pub fn decode_soft_only(envelope: &[u8; 48], confidence: &[u8]) -> Option<Speech
             candidates.push(repaired);
         }
     }
+    candidates.retain(|c| mode(c) && crc16(&c[28..34]) == u16::from_be_bytes([c[34], c[35]]));
     let weighted = crate::tuning::on(crate::tuning::WEIGHTED_DISTANCE);
     let (hamming_limit, weight_limit) = soft_limits(weighted);
-    candidates.into_iter().find_map(|c| {
-        if !mode(&c) || crc16(&c[28..34]) != u16::from_be_bytes([c[34], c[35]]) {
-            return None;
-        }
-        let speech = checked(&c, &received, &decoded, hamming_limit)?;
-        if weighted {
-            // Disagreements on reliable bits are evidence against the
-            // candidate; on unreliable ones they are expected noise.
-            let encoded = convolution(&decoded);
-            let weight: u32 = (0..176)
-                .filter(|&i| encoded[i] != received[i])
-                .map(|i| weights[i] as u32)
-                .sum();
-            if weight > weight_limit {
-                return None;
+    // The best path first against every candidate tail, then the runner-ups.
+    paths.iter().enumerate().find_map(|(rank, decoded)| {
+        let (hamming_limit, weight_limit) = if rank == 0 {
+            (hamming_limit, weight_limit)
+        } else {
+            (
+                hamming_limit.min(LIST_DISTANCE),
+                weight_limit.min(LIST_WEIGHT_LIMIT),
+            )
+        };
+        candidates.iter().find_map(|c| {
+            let speech = checked(c, &received, decoded, hamming_limit)?;
+            if weighted {
+                // Disagreements on reliable bits are evidence against the
+                // candidate; on unreliable ones they are expected noise.
+                let encoded = convolution(decoded);
+                let weight: u32 = (0..176)
+                    .filter(|&i| encoded[i] != received[i])
+                    .map(|i| weights[i] as u32)
+                    .sum();
+                if weight > weight_limit {
+                    return None;
+                }
             }
-        }
-        Some(speech)
+            Some(speech)
+        })
     })
 }
 fn soft_limits(weighted: bool) -> (u16, u32) {
@@ -479,6 +556,48 @@ mod tests {
         assert_eq!(speech.payload, payload);
         // Without reliabilities the soft path is the hard path.
         assert!(decode_soft(&envelope, &[]).is_none());
+    }
+
+    #[test]
+    fn list_viterbi_ranks_single_divergence_paths_by_cost() {
+        let mut state = 0x1234_5678_9abc_def1u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let cost = |path: &[u8; 94], received: &[u8; 176], weights: &[u8; 176]| -> u32 {
+            let encoded = convolution(path);
+            (0..176)
+                .filter(|&i| encoded[i] != received[i])
+                .map(|i| weights[i] as u32)
+                .sum()
+        };
+        for _ in 0..200 {
+            let mut input = [0u8; 94];
+            for bit in &mut input[..86] {
+                *bit = (next() & 1) as u8;
+            }
+            let mut received = convolution(&input);
+            let mut weights = [0u8; 176];
+            for (r, w) in received.iter_mut().zip(&mut weights) {
+                *w = (next() >> 56) as u8;
+                if next() % 6 == 0 {
+                    *r ^= 1;
+                }
+            }
+            let paths = soft_viterbi_list(&received, &weights, 4);
+            assert_eq!(paths[0], soft_viterbi(&received, &weights));
+            assert!(paths.len() <= 5);
+            let costs: Vec<u32> = paths.iter().map(|p| cost(p, &received, &weights)).collect();
+            assert!(costs.windows(2).all(|w| w[0] <= w[1]), "{costs:?}");
+            for (i, p) in paths.iter().enumerate() {
+                // Every path is a terminated code path, and each is distinct.
+                assert!(p[86..].iter().all(|b| *b == 0));
+                assert!(paths[..i].iter().all(|q| q != p));
+            }
+        }
     }
 
     #[test]

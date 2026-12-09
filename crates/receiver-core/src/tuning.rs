@@ -23,6 +23,12 @@ pub const CHANNELIZER: u32 = 1 << 6;
 /// Run a channel's detectors only while something is on it (see
 /// `pipeline::QUIET_SECONDS`).
 pub const QUIET_CHANNELS: u32 = 1 << 7;
+/// Agreeing bits of a combined frame add their reliabilities (saturating)
+/// instead of keeping the larger one.
+pub const COMBINE_SUM: u32 = 1 << 8;
+/// When the best soft Viterbi path fails its checks, try the runner-up paths
+/// that leave it once (a list Viterbi decoder), under stricter limits.
+pub const LIST_VITERBI: u32 = 1 << 9;
 
 pub const ALL: u32 = COMBINE
     | MARKER_TOLERANCE
@@ -31,7 +37,9 @@ pub const ALL: u32 = COMBINE
     | WEIGHTED_DISTANCE
     | CONSERVATIVE_ERASURES
     | CHANNELIZER
-    | QUIET_CHANNELS;
+    | QUIET_CHANNELS
+    | COMBINE_SUM
+    | LIST_VITERBI;
 
 static FLAGS: AtomicU32 = AtomicU32::new(ALL);
 

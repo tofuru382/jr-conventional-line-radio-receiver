@@ -155,11 +155,13 @@ fn combined_frames_take_each_bit_from_the_more_reliable_detector() {
     // Bit 0 disagrees: the alternate is surer. Bit 1 disagrees: the primary.
     alternate.confidence[0] = 50;
     primary.confidence[1] = 40;
-    // Bits 2 and 3 agree (both 1 then 0): the larger reliability is kept.
+    // Bits 2 and 3 agree (both 1 then 0): their reliabilities add, and the
+    // sum saturates.
     alternate.confidence[2] = 30;
+    primary.confidence[3] = 250;
     let c = combine(&primary, &alternate).unwrap();
     assert_eq!(c.received[0] >> 4, 0b0010);
-    assert_eq!(&c.confidence[..4], &[40, 30, 30, 10]);
+    assert_eq!(&c.confidence[..4], &[40, 30, 40, 255]);
     // Different alignments or no soft decisions: nothing to combine.
     assert!(combine(&primary, &frame(2, 0)).is_none());
     assert!(combine(&frame(0, 0), &frame(0, 0)).is_none());
