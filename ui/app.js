@@ -134,6 +134,65 @@ function syncNativeMonitor() {
     console.warn(e);
   });
 }
+// Android output choice (kept per device): the app's own AAudio player
+// (native_audio.rs: keeps playing in the background, its own jitter buffer,
+// the same leveler and 64-tap resampler) or the WebView's Web Audio player.
+// Web Audio stays the default until the native player is checked on phones.
+const outputKey = "jr-clrr.native-output";
+function nativeOutputPreferred() {
+  try {
+    return localStorage.getItem(outputKey) === "on";
+  } catch {
+    return false;
+  }
+}
+function addOutputChoice() {
+  const label = el("label", undefined, "check-label output-choice");
+  label.htmlFor = "native-output";
+  const box = el("input");
+  box.id = "native-output";
+  box.type = "checkbox";
+  box.checked = nativeAudio;
+  label.append(box, "端末で直接再生（裏に回しても再生）");
+  box.addEventListener("change", () => {
+    try {
+      localStorage.setItem(outputKey, box.checked ? "on" : "off");
+    } catch {
+      // Not persisted; the choice still applies now.
+    }
+    // Stop the old path before starting the other.
+    if (nativeAudio) {
+      nativeMonitorState = "";
+      invoke("set_native_monitor", {
+        settings: { enabled: false, selected: null, automatic: false, volume: 0, inactive: true },
+      }).catch(() => {});
+    }
+    nativeAudio = box.checked;
+    resetAudio();
+    if (nativeAudio) syncNativeMonitor();
+    else prepareAudio().catch(fail);
+    syncAudioPush();
+    setControls();
+    healthAt = 0;
+    renderAudioLoss();
+  });
+  document.querySelector(".audio-controls").append(label);
+}
+// The native player's health, on the same line as Web Audio's losses:
+// underruns mean playback ran dry in the middle of a call; its buffer then
+// grows, adding delay but no gaps.
+let healthAt = 0;
+async function refreshPlaybackHealth() {
+  if (!nativeAudio || Date.now() - healthAt < 1000) return;
+  healthAt = Date.now();
+  try {
+    const s = await invoke("native_audio_status");
+    if (!s || !nativeAudio) return;
+    $("audio-loss").textContent = `再生の途切れ：${s.underruns ? `${s.underruns} 回` : "なし"}・再生の遅れ ${(s.buffer_ms / 1000).toFixed(1)} 秒${s.rate ? `・出力 ${s.rate.toLocaleString()} Hz` : ""}（端末で直接再生）`;
+  } catch {
+    // Older backend without the command: keep the line as it is.
+  }
+}
 // Three rising tones through the chosen output, so the playback path can be
 // checked without any radio signal (same as native_audio::test_tone).
 function testTone() {
@@ -1503,6 +1562,10 @@ function play(frames) {
 // Where the live audio was lost after decoding (the reception counters show
 // what was lost before it).
 function renderAudioLoss() {
+  if (nativeAudio) {
+    void refreshPlaybackHealth();
+    return;
+  }
   const s = audioPlayer?.stats;
   const parts = [];
   if (s?.missing) parts.push(`届かなかった音声 ${s.missing} フレーム（${(s.missing * 0.04).toFixed(1)} 秒）`);
@@ -2748,6 +2811,7 @@ async function poll() {
             play(result.audio);
           else resetAudio();
           syncNativeMonitor();
+          void refreshPlaybackHealth();
         }
         const stateLabel = s.reconnecting
           ? "再接続中"
@@ -2840,9 +2904,11 @@ try {
       applySimpleLayout(simpleName);
       addViewMode();
     }
-    // Live audio always plays through Web Audio (the app's own player is off).
-    nativeAudio = false;
+    // Android may play live audio with the app's own player instead of
+    // Web Audio (a per-device choice, off unless turned on).
+    nativeAudio = !!platform.android && nativeOutputPreferred();
     if (platform.android) {
+      addOutputChoice();
       addTestSound();
       addRecordingsBrowser();
     }

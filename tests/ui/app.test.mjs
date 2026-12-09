@@ -423,12 +423,39 @@ test("Android plays live audio through Web Audio and holds the background servic
   assert.deepEqual(service, [true]);
   const snapshots = app.calls.filter((c) => c.command === "snapshot");
   assert.ok(snapshots.length > 0);
-  // The app's own player stays off: audio frames come with each snapshot.
+  // The app's own player stays off unless chosen: audio frames come with
+  // each snapshot.
   assert.ok(snapshots.every((c) => !("audio" in c.args)));
   assert.equal(app.calls.some((c) => c.command === "set_native_monitor"), false);
-  assert.equal(app.$("native-output"), null);
+  assert.equal(app.$("native-output").checked, false);
   await app.click("start");
   assert.deepEqual(service, [true, false]);
+});
+test("Android can play live audio with the app's own player, kept per device", async (t) => {
+  const app = await setup(t, {
+    platformInfo: { android: true, soapy: false },
+  });
+  app.$("listen").checked = true;
+  app.$("native-output").checked = true;
+  app.$("native-output").dispatchEvent(new app.w.Event("change"));
+  assert.equal(app.w.localStorage.getItem("jr-clrr.native-output"), "on");
+  await app.click("start");
+  await app.poll();
+  const native = app.calls.filter((c) => c.command === "set_native_monitor");
+  assert.ok(native.length > 0);
+  assert.equal(native.at(-1).args.settings.enabled, true);
+  // The page no longer takes the audio: the native player drains it.
+  const snapshots = app.calls.filter((c) => c.command === "snapshot");
+  assert.ok(snapshots.length > 0 && snapshots.every((c) => c.args.audio === false));
+  assert.match(app.$("audio-loss").textContent, /再生の途切れ：2 回・再生の遅れ 1\.0 秒・出力 48,000 Hz/);
+  // Back to Web Audio: the native player is told to let go.
+  app.$("native-output").checked = false;
+  app.$("native-output").dispatchEvent(new app.w.Event("change"));
+  assert.equal(app.w.localStorage.getItem("jr-clrr.native-output"), "off");
+  assert.equal(
+    app.calls.filter((c) => c.command === "set_native_monitor").at(-1).args.settings.inactive,
+    true,
+  );
 });
 test("Android sends the band layout to the notification once per change", async (t) => {
   const app = await setup(t, { platformInfo: { android: true, soapy: false } });
