@@ -145,6 +145,23 @@ fn evaluate(args: &[String]) -> Result<()> {
             total.clock_slips,
             total.alternate_accepted,
         );
+        if std::env::var_os("JR_EVAL_RAW_RELIABILITY").is_some() {
+            let bins: Vec<String> = total
+                .raw_reliability
+                .iter()
+                .enumerate()
+                .filter(|(_, [ok, bad])| ok + bad > 0)
+                .map(|(k, [ok, bad])| {
+                    format!(
+                        "{}: {:.1e} ({})",
+                        16 * k,
+                        *bad as f64 / (ok + bad) as f64,
+                        ok + bad
+                    )
+                })
+                .collect();
+            eprintln!("    raw-bit error by reliability  {}", bins.join("  "));
+        }
         if base.pipeline {
             eprintln!(
                 "    pipeline  combined {}  cpu {:.1} % of real time",

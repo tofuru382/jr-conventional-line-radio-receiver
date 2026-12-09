@@ -177,6 +177,11 @@ pub struct Report {
     /// counted over correctly accepted frames.
     pub unprotected_bit_errors: u64,
     pub unprotected_bits: u64,
+    /// The unprotected bits of correctly accepted frames by channel
+    /// reliability (16 bins of 16, the last one 240..=255): `[correct, wrong]`
+    /// per bin (single-detector runs; not counted in pipeline mode).
+    #[serde(default)]
+    pub raw_reliability: [[u64; 2]; 16],
     /// Data frames whose 28 information bytes were recovered exactly.
     pub data_accepted: u64,
     /// Data frames accepted with information never transmitted.
@@ -237,6 +242,10 @@ impl Report {
         self.voice_false += other.voice_false;
         self.unprotected_bit_errors += other.unprotected_bit_errors;
         self.unprotected_bits += other.unprotected_bits;
+        for (bin, other) in self.raw_reliability.iter_mut().zip(&other.raw_reliability) {
+            bin[0] += other[0];
+            bin[1] += other[1];
+        }
         self.data_accepted += other.data_accepted;
         self.data_false += other.data_false;
         self.symbols_compared += other.symbols_compared;
@@ -730,6 +739,14 @@ pub fn run(condition: &Condition) -> Result<Report, String> {
                         .zip(&payloads[i])
                         .map(|(a, b)| u64::from((a ^ b).count_ones()))
                         .sum::<u64>();
+                    if let Some(reliability) = voice_frame::raw_reliability(&frame.confidence) {
+                        for (k, &r) in reliability.iter().enumerate() {
+                            let bit = 78 + k;
+                            let wrong =
+                                (speech.payload[bit / 8] ^ payloads[i][bit / 8]) >> (bit % 8) & 1;
+                            report.raw_reliability[r as usize / 16][wrong as usize] += 1;
+                        }
+                    }
                 }
                 Some(_) => {}
                 None => report.voice_false += 1,

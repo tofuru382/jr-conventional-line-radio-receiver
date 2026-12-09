@@ -230,6 +230,23 @@ fn word_confidence(confidence: &[u8]) -> [u8; 336] {
     }
     out
 }
+/// Payload bits 78..158 travel without the convolutional code or any check;
+/// the voice decoder can only judge them by the channel's reliabilities.
+pub const RAW_BITS: usize = 80;
+/// The channel reliability of each raw payload bit (index `i` is payload bit
+/// `78 + i`, LSB-first as in [`Speech::payload`]), from the envelope's
+/// per-bit confidence. `None` without soft decisions.
+pub fn raw_reliability(confidence: &[u8]) -> Option<[u8; RAW_BITS]> {
+    if confidence.len() != 384 {
+        return None;
+    }
+    let word = word_confidence(confidence);
+    // As in `checked`: word bits 0..40, then 128..168.
+    let mut out = [0; RAW_BITS];
+    out[..40].copy_from_slice(&word[..40]);
+    out[40..].copy_from_slice(&word[128..168]);
+    Some(out)
+}
 fn tail(word: &mut [u8; 42]) {
     let crc = crc16(&word[28..34]);
     word[34..36].copy_from_slice(&crc.to_be_bytes());
