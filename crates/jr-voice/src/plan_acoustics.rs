@@ -17,13 +17,11 @@ fn correlation(pcm: &[i16]) -> [f32; 141] {
     }
     let (size, total) = (n as i64, sums[n]);
     let total_square = total * total;
+    let raws = lagged_products(pcm);
     let mut out = [0.0; 141];
     for (i, c) in out.iter_mut().enumerate() {
         let lag = i + 20;
-        let mut raw = 0i64;
-        for j in 0..n - lag {
-            raw += pcm[j] as i64 * pcm[j + lag] as i64;
-        }
+        let raw = raws[i];
         let (left_sum, right_sum) = (sums[n - lag], total - sums[lag]);
         let extra = (size - lag as i64) * total_square;
         let cov = size * size * raw - size * total * (left_sum + right_sum) + extra;
@@ -33,6 +31,21 @@ fn correlation(pcm: &[i16]) -> [f32; 141] {
         *c = (cov as f32 / (left as f32 * right as f32).max(1e-30).sqrt()).clamp(-1.0, 1.0);
     }
     out
+}
+/// `sum(pcm[j] * pcm[j + lag])` for lags 20..=160, exactly. Each product of
+/// two i16 fits an i32, so it is formed in i32 and summed in i64: the same
+/// sums as multiplying in i64, but the loop vectorizes (about twice as fast
+/// on x86; NEON's widening multiplies on AArch64).
+fn lagged_products(pcm: &[i16]) -> [i64; 141] {
+    let n = pcm.len();
+    std::array::from_fn(|i| {
+        let lag = i + 20;
+        pcm[..n.saturating_sub(lag)]
+            .iter()
+            .zip(&pcm[lag.min(n)..])
+            .map(|(&a, &b)| (a as i32 * b as i32) as i64)
+            .sum()
+    })
 }
 fn bands(pcm: &[i16]) -> [f32; 20] {
     let mut real = [0.0; 512];

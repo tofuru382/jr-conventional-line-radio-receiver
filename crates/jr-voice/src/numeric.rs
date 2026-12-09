@@ -3,6 +3,28 @@ use crate::models::Tensor;
 use std::sync::OnceLock;
 pub const PI: f32 = std::f32::consts::PI;
 
+/// Dot product in eight interleaved partial sums, added pairwise at the end.
+/// A single running sum must add in order and cannot use SIMD; this fixed
+/// order vectorizes (NEON on AArch64, SSE/AVX on x86) and gives the same
+/// result on every platform. Slices are taken to the shorter length.
+#[inline]
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let n = a.len().min(b.len());
+    let (a, b) = (&a[..n], &b[..n]);
+    let mut lanes = [0.0f32; 8];
+    let (chunks_a, chunks_b) = (a.chunks_exact(8), b.chunks_exact(8));
+    let (tail_a, tail_b) = (chunks_a.remainder(), chunks_b.remainder());
+    for (x, y) in chunks_a.zip(chunks_b) {
+        for k in 0..8 {
+            lanes[k] += x[k] * y[k];
+        }
+    }
+    for (k, (x, y)) in tail_a.iter().zip(tail_b).enumerate() {
+        lanes[k] += x * y;
+    }
+    ((lanes[0] + lanes[4]) + (lanes[2] + lanes[6]))
+        + ((lanes[1] + lanes[5]) + (lanes[3] + lanes[7]))
+}
 pub fn affine(input: &[f32], weight: Tensor, bias: &[f32], output: &mut [f32]) {
     affine_columns(input, weight, bias, output, 0, weight.cols);
 }
@@ -27,12 +49,17 @@ pub fn affine_columns(
             output[j] = sum * weight.quantum;
         }
     } else if !weight.quantized.is_empty() {
-        for j in 0..columns {
-            let mut sum = 0.0;
-            for i in 0..weight.rows {
-                sum += input[i] * weight.quantized[i * weight.cols + offset + j] as f32;
+        // Row by row, so consecutive columns vectorize; each column still
+        // adds its rows in order, exactly as a per-column loop would.
+        for (i, &x) in input[..weight.rows].iter().enumerate() {
+            let row =
+                &weight.quantized[i * weight.cols + offset..i * weight.cols + offset + columns];
+            for (o, &q) in output[..columns].iter_mut().zip(row) {
+                *o += x * q as f32;
             }
-            output[j] = sum * weight.quantum;
+        }
+        for o in &mut output[..columns] {
+            *o *= weight.quantum;
         }
     } else {
         for i in 0..weight.rows {

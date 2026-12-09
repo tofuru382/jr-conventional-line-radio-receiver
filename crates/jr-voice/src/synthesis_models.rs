@@ -51,11 +51,8 @@ impl Layer {
         assert_eq!(input.len(), self.input);
         (0..self.output)
             .map(|o| {
-                let mut sum = 0.0_f32;
-                for i in 0..self.input {
-                    sum += input[i] * self.weight[o * self.input + i];
-                }
-                let sum = sum + self.bias[o];
+                let row = &self.weight[o * self.input..(o + 1) * self.input];
+                let sum = crate::numeric::dot(input, row) + self.bias[o];
                 if activation {
                     sum.tanh()
                 } else {

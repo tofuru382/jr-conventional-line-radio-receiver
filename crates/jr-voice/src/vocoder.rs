@@ -271,11 +271,13 @@ impl Vocoder {
             let fade_from = self
                 .final_impulse
                 .filter(|_| curve.is_some() && block % 2 == 0);
-            let mut shaped: [f32; 80] = std::array::from_fn(|i| convolve(&extended, i, &impulse));
+            let taps = reversed(&impulse);
+            let mut shaped: [f32; 80] = std::array::from_fn(|i| convolve(&extended, i, &taps));
             if let Some(old) = &fade_from {
+                let old = reversed(old);
                 for (i, sample) in shaped.iter_mut().enumerate().take(32) {
                     let t = (i + 1) as f32 / 32.0;
-                    *sample = (1.0 - t) * convolve(&extended, i, old) + t * *sample;
+                    *sample = (1.0 - t) * convolve(&extended, i, &old) + t * *sample;
                 }
             }
             if curve.is_some() {
@@ -337,10 +339,12 @@ impl Vocoder {
 /// One output of the source/filter convolution, summed in binary32 in the
 /// order the model was trained with (newest input first). A wider sum
 /// changes the result by about -120 dB, below what 16-bit PCM can carry.
-fn convolve(extended: &[f32; 335], i: usize, impulse: &[f32]) -> f32 {
-    let mut sum = 0.0;
-    for j in 0..128 {
-        sum += extended[255 + i - j] * impulse[j];
-    }
-    sum
+/// The first 128 taps of an impulse response, last tap first.
+fn reversed(impulse: &[f32; 256]) -> [f32; 128] {
+    std::array::from_fn(|m| impulse[127 - m])
+}
+/// Output sample `i` of the block: `sum(extended[255 + i - j] * impulse[j])`
+/// over the 128 taps, as one contiguous dot product with the reversed taps.
+fn convolve(extended: &[f32; 335], i: usize, taps: &[f32; 128]) -> f32 {
+    crate::numeric::dot(&extended[128 + i..256 + i], taps)
 }
