@@ -186,7 +186,11 @@ pub fn read(roots: &[PathBuf], path: &str) -> Result<Vec<u8>, String> {
     if meta.len() > MAX_WAV_BYTES {
         return Err("録音ファイルが大きすぎます。".into());
     }
-    std::fs::read(&file).map_err(|e| format!("録音ファイルを読み込めませんでした。{e}"))
+    let mut bytes =
+        std::fs::read(&file).map_err(|e| format!("録音ファイルを読み込めませんでした。{e}"))?;
+    // A call still being saved, or cut short by a crash, plays in full.
+    receiver_core::wave::repair_pcm_header(&mut bytes);
+    Ok(bytes)
 }
 
 /// Deletes one recorded call (a WAV of a `recording-*` folder of a known

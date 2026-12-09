@@ -16,3 +16,7 @@ serde_json = "1"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+# Function names are not needed to run (nothing symbolizes backtraces) and
+# were about 2.9 MB of the Android library, kept uncompressed in the APK.
+# Panic messages keep their file and line.
+strip = "symbols"

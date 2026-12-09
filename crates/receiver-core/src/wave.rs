@@ -121,9 +121,39 @@ impl IqWave {
         Ok(n)
     }
 }
+/// How often a WAV being written has its sizes rewritten: every two seconds
+/// of 8 kHz audio. A recording cut short by a crash or power loss then plays
+/// to within two seconds of where it stopped, instead of not at all (a
+/// header written once at the start says it holds nothing).
+const HEADER_REFRESH_SAMPLES: u64 = 16_000;
+/// Corrects, in memory, the sizes of a 16-bit PCM WAV that [`PcmWave`] was
+/// still writing when its process stopped: when the header accounts for
+/// fewer samples than the file holds, the sizes are set to every whole sample
+/// present. Returns whether it changed anything; other files are left alone.
+pub fn repair_pcm_header(bytes: &mut [u8]) -> bool {
+    if bytes.len() < 44
+        || &bytes[..4] != b"RIFF"
+        || &bytes[8..16] != b"WAVEfmt "
+        || u32le(&bytes[16..]) != 16
+        || u16le(&bytes[20..]) != 1
+        || u16le(&bytes[34..]) != 16
+        || &bytes[36..40] != b"data"
+    {
+        return false;
+    }
+    let present = ((bytes.len() - 44) & !1).min(u32::MAX as usize - 36) as u32;
+    if u32le(&bytes[40..]) >= present {
+        return false;
+    }
+    bytes[4..8].copy_from_slice(&(36 + present).to_le_bytes());
+    bytes[40..44].copy_from_slice(&present.to_le_bytes());
+    true
+}
 pub struct PcmWave {
     file: File,
     samples: u64,
+    // Samples the header on disk accounts for.
+    in_header: u64,
 }
 impl PcmWave {
     pub fn samples(&self) -> u64 {
@@ -133,6 +163,7 @@ impl PcmWave {
         let mut s = Self {
             file: OpenOptions::new().write(true).create_new(true).open(path)?,
             samples: 0,
+            in_header: 0,
         };
         s.header()?;
         Ok(s)
@@ -144,6 +175,9 @@ impl PcmWave {
         let b: Vec<_> = pcm.iter().flat_map(|v| v.to_le_bytes()).collect();
         self.file.write_all(&b)?;
         self.samples += pcm.len() as u64;
+        if self.samples - self.in_header >= HEADER_REFRESH_SAMPLES {
+            self.header()?;
+        }
         Ok(())
     }
     pub fn silence(&mut self, mut samples: u64) -> std::io::Result<()> {
@@ -176,6 +210,7 @@ impl PcmWave {
         self.file.write_all(b"data")?;
         self.file.write_all(&size.to_le_bytes())?;
         self.file.seek(SeekFrom::End(0))?;
+        self.in_header = self.samples;
         Ok(())
     }
     pub fn finish(mut self) -> std::io::Result<()> {
@@ -184,5 +219,37 @@ impl PcmWave {
         self.file.set_len(44 + self.samples * 2)?;
         self.header()?;
         self.file.sync_all()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wav_cut_short_plays_up_to_its_last_header_and_repairs_fully() {
+        let path = std::env::temp_dir().join(format!("jr-wave-{}.wav", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        {
+            let mut wave = PcmWave::create(&path).unwrap();
+            for _ in 0..70 {
+                wave.write(&[1000; 320]).unwrap();
+            }
+            // Dropped without finish(), as when the process is killed.
+        }
+        let mut bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(bytes.len(), 44 + 2 * 22_400);
+        // 22,400 samples written: the header was last refreshed at 16,000.
+        assert_eq!(u32le(&bytes[40..]), 2 * 16_000);
+        assert_eq!(u32le(&bytes[4..]), 36 + 2 * 16_000);
+        assert!(repair_pcm_header(&mut bytes));
+        assert_eq!(u32le(&bytes[40..]), 2 * 22_400);
+        assert_eq!(u32le(&bytes[4..]), 36 + 2 * 22_400);
+        // A finished or foreign file is left as it is.
+        assert!(!repair_pcm_header(&mut bytes));
+        let mut other = b"RIFF\0\0\0\0WAVEjunk".to_vec();
+        other.resize(100, 0);
+        assert!(!repair_pcm_header(&mut other));
     }
 }
