@@ -816,9 +816,12 @@ document.addEventListener("click", (event) => {
   if (panel) panel.open = true;
   target.focus({ preventScroll: true });
 });
+// The RTL-TCP local network permission's last answer (see localNetworkProblem).
+let localNetwork = "ok";
 // The error line shows only what stopped and what to do.
 function fail(error) {
-  const text = friendlyError(error);
+  const text =
+    friendlyError(error) + ($("input-kind").value === "rtl_tcp" ? localNetworkHint() : "");
   if ($("error").textContent !== text) $("error").textContent = text;
   $("error").hidden = false;
 }
@@ -1495,6 +1498,17 @@ function play(frames) {
   if (!audioRouteOpen()) return;
   if (!context || context.state !== "running" || !$("listen").checked) return;
   audioPlayer.enqueue(frames, selected);
+  renderAudioLoss();
+}
+// Where the live audio was lost after decoding (the reception counters show
+// what was lost before it).
+function renderAudioLoss() {
+  const s = audioPlayer?.stats;
+  const parts = [];
+  if (s?.missing) parts.push(`届かなかった音声 ${s.missing} フレーム（${(s.missing * 0.04).toFixed(1)} 秒）`);
+  if (s?.skipped) parts.push(`再生待ちが多すぎて省いた ${s.skipped} フレーム`);
+  if (s?.rebuffered) parts.push(`再生が追いつき待ち直した ${s.rebuffered} 回`);
+  $("audio-loss").textContent = `再生の途切れ：${parts.length ? parts.join("・") : "なし"}`;
 }
 function receiveCheck(c) {
   const check = el("input");
@@ -2229,6 +2243,21 @@ function renderUsbWait(s) {
     fail(message);
   }
 }
+// RTL-TCP on Android 17+: the local network needs a permission ("Nearby
+// devices"). Asked for the first time, start again once it is answered; a
+// server on the Internet works without it, so a denial does not stop a start,
+// but a failed connection then says how to allow it.
+function localNetworkProblem() {
+  localNetwork = window.JrAndroid?.requestLocalNetwork?.() ?? "ok";
+  if (localNetwork === "asking")
+    return "LAN 上の RTL-TCP サーバーに接続するには「付近のデバイス」の許可が必要です。許可してから、もう一度押してください。";
+  return null;
+}
+function localNetworkHint() {
+  return localNetwork === "denied"
+    ? "（LAN 上のサーバーなら、設定 → アプリ → 権限で「付近のデバイス」を許可してください）"
+    : "";
+}
 function usbProblem(answer) {
   if (answer === "busy")
     return "ドングルを開けません。Rtl-sdr driver を閉じるか、挿し直してください。";
@@ -2347,6 +2376,12 @@ async function startReception() {
     await flushPreferences();
     // The folder for calls' IQ, as it is now.
     applyIqOnCalls();
+    audioPlayer?.clearStats();
+    renderAudioLoss();
+    if (input.kind === "rtl_tcp" && platform.android) {
+      const problem = localNetworkProblem();
+      if (problem) throw new Error(problem);
+    }
     if (input.kind === "usb" && platform.android) {
       // Built-in driver: Android hands the dongle over (asking first if needed).
       const problem = usbProblem(window.JrAndroid?.requestUsb?.());
@@ -2573,10 +2608,14 @@ $("tcp-test").addEventListener("click", async () => {
       },
       [{ frequency_hz: 352603125 }],
     );
+    if (platform.android) {
+      const problem = localNetworkProblem();
+      if (problem) throw new Error(problem);
+    }
     const probe = await invoke("test_rtl_tcp", { radio: input.radio });
     result.textContent = `接続できました：${probe.address}・${probe.tuner}（ゲイン ${probe.gain_count} 段）`;
   } catch (e) {
-    result.textContent = `接続できません：${e.message ?? e}`;
+    result.textContent = `接続できません：${e.message ?? e}${localNetworkHint()}`;
   } finally {
     lockSettings();
   }

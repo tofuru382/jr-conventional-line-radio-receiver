@@ -140,8 +140,33 @@ class MainActivity : TauriActivity() {
       NativeBand.layout = json
     }
 
+    /**
+     * RTL-TCP: on Android 17+ connections to the local network need
+     * ACCESS_LOCAL_NETWORK. Returns "ok" (granted, or not needed), "asking"
+     * (the system dialog is open now) or "denied" (turned down: only the app's
+     * settings can grant it).
+     */
+    @JavascriptInterface
+    fun requestLocalNetwork(): String {
+      if (Build.VERSION.SDK_INT < 37) return "ok"
+      if (ContextCompat.checkSelfPermission(this@MainActivity, LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED) {
+        return "ok"
+      }
+      val prefs = getSharedPreferences("permissions", MODE_PRIVATE)
+      if (prefs.getBoolean("localNetworkAsked", false) && !shouldShowRequestPermissionRationale(LOCAL_NETWORK)) {
+        return "denied"
+      }
+      prefs.edit().putBoolean("localNetworkAsked", true).apply()
+      runOnUiThread { requestPermissions(arrayOf(LOCAL_NETWORK)) {} }
+      return "asking"
+    }
+
     /** Whether the phone sees the dongle on USB right now. */
     @JavascriptInterface fun usbAttached(): Boolean = UsbDongle.find(this@MainActivity) != null
+  }
+
+  private companion object {
+    const val LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
   }
 
   private fun requestNotificationPermission() {

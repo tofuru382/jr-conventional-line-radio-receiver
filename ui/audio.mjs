@@ -1,7 +1,7 @@
 const SAMPLE_RATE = 8000;
 const FRAME_SECONDS = 320 / SAMPLE_RATE;
-// Cover synthesis lookahead (160 ms) plus a delayed UI poll (up to 280 ms)
-// when the first half-second input burst arrives. Subsequent frames stay on
+// Cover the delayed arrival of the first frames (synthesis lookahead, IPC
+// and a delayed poll) when the first input burst arrives. Subsequent frames stay on
 // the same audio timeline.
 const BUFFER_SECONDS = 0.44;
 const MAX_GAP_SECONDS = 1;
@@ -34,6 +34,7 @@ const HOLD_BLOCKS = 8; // …for more than 160 ms: background,
 const DEPTH = 0.5; // turned down by at most 6 dB,
 const CLOSE = 0.15; // over about 130 ms, and back up at once.
 const PAUSE_BLOCKS = 30; // 0.6 s without speech: next speech is new
+const PAUSE_SECONDS = (PAUSE_BLOCKS * BLOCK) / SAMPLE_RATE;
 const FRESH_BLOCKS = 10; // re-measure it quickly for 200 ms
 function softLimit(x) {
   const y = x / 32767;
@@ -48,6 +49,14 @@ export class Leveler {
   below = 0;
   quiet = PAUSE_BLOCKS;
   fresh = 0;
+  /**
+   * The next speech is another transmission (a channel switch, or no audio
+   * for a while: frames that never came are a pause too, though no quiet
+   * block was seen), measured afresh from unity gain.
+   */
+  pause() {
+    this.quiet = PAUSE_BLOCKS;
+  }
   /** Returns a new Int16-range array; the input is not modified. */
   process(pcm) {
     const out = Array.from(pcm);
@@ -114,20 +123,53 @@ export class Leveler {
   }
 }
 
-// Keep interpolation history and fractional input position across PCM frames.
-// One input sample of delay lets each output interpolate between real adjacent
-// samples, including the last sample of one frame and the first of the next.
-// Resample here so separate Web Audio sources never restart their resampler or
-// round independent playback-rate durations at each 40 ms boundary.
+// Band-limited resampling from 8 kHz to the output rate (the same 64-tap
+// Blackman-windowed sinc as native_audio::Resampler: flat to about 3.4 kHz,
+// images above 4 kHz 60 dB or more down). Linear interpolation took 4.2 dB
+// off 3 kHz and 5.9 dB off 3.5 kHz, and left the images at 4.2–5 kHz only
+// 9–13 dB down: muffled and gritty. The output runs HALF input samples
+// (4 ms) behind; history and the fractional position carry across PCM frames
+// so 40 ms boundaries never restart it, and the rate may change between
+// frames (clock correction).
+const HALF = 32;
+const TAPS = HALF * 2;
+const PHASES = 1024;
+const KERNELS = (() => {
+  const cutoff = 0.92;
+  const kernels = [];
+  for (let p = 0; p <= PHASES; p++) {
+    const fraction = p / PHASES;
+    const taps = new Float64Array(TAPS);
+    let dc = 0;
+    for (let k = 0; k < TAPS; k++) {
+      // Tap k weighs input sample (position − HALF + 1 + k).
+      const x = fraction + HALF - 1 - k;
+      if (Math.abs(x) >= HALF) continue;
+      const t = Math.PI * cutoff * x;
+      const sinc = t === 0 ? 1 : Math.sin(t) / t;
+      const angle = (Math.PI * x) / HALF;
+      const window = 0.42 + 0.5 * Math.cos(angle) + 0.08 * Math.cos(2 * angle);
+      taps[k] = cutoff * sinc * window;
+      dc += taps[k];
+    }
+    kernels.push(Float32Array.from(taps, v => v / dc));
+  }
+  return kernels;
+})();
+// Input kept from earlier frames: enough for the delayed output's taps.
+const HISTORY = TAPS - 1;
+
 class PcmResampler {
   constructor(outputRate) {
     this.outputRate = outputRate;
+    this.input = new Float32Array(HISTORY);
     this.reset();
   }
 
+  /** Forgets earlier input (a discontinuity): the next starts from silence. */
   reset() {
     this.position = 0;
-    this.previous = undefined;
+    this.history = new Float32Array(HISTORY);
   }
 
   length(inputLength, rate) {
@@ -137,16 +179,25 @@ class PcmResampler {
 
   write(pcm, rate, output) {
     const step = (SAMPLE_RATE * rate) / this.outputRate;
+    if (this.input.length !== HISTORY + pcm.length) {
+      this.input = new Float32Array(HISTORY + pcm.length);
+    }
+    const x = this.input;
+    x.set(this.history);
+    for (let i = 0; i < pcm.length; i++) x[HISTORY + i] = pcm[i] / 32768;
     for (let i = 0; i < output.length; i++) {
-      const position = this.position + i * step;
+      // Input position (in x) of this output, HALF samples behind.
+      const position = this.position + i * step + HISTORY - HALF;
       const index = Math.floor(position);
-      const fraction = position - index;
-      const left = index === 0 ? (this.previous ?? pcm[0]) : pcm[index - 1];
-      output[i] = (left + (pcm[index] - left) * fraction) / 32768;
+      const taps = KERNELS[Math.round((position - index) * PHASES)];
+      const first = index + 1 - HALF;
+      let sum = 0;
+      for (let k = 0; k < TAPS; k++) sum += x[first + k] * taps[k];
+      output[i] = sum;
     }
     this.position += output.length * step - pcm.length;
     if (Math.abs(this.position) < 1e-9) this.position = 0;
-    this.previous = pcm.at(-1);
+    this.history = x.slice(x.length - HISTORY);
   }
 }
 
@@ -161,7 +212,19 @@ export class AudioPlayer {
     this.sources = new Set();
     /** Set to a Leveler to even out the loudness of live audio. */
     this.leveler = null;
+    this.clearStats();
     this.reset();
+  }
+
+  /**
+   * Where live audio was lost on the way to the speaker (since the last
+   * clear): frames of a call that never arrived (`missing`, a gap under a
+   * second; longer is a pause), frames left out because too much was
+   * already queued (`skipped`), and times playback ran dry in a call and
+   * waited for more (`rebuffered`).
+   */
+  clearStats() {
+    this.stats = { missing: 0, skipped: 0, rebuffered: 0 };
   }
 
   get active() {
@@ -181,6 +244,8 @@ export class AudioPlayer {
     this.end = undefined;
     this.rate = 1;
     this.resampler.reset();
+    // Another channel, call or start: not the speaker the leveler measured.
+    this.leveler?.pause();
   }
 
   enqueue(frames, channel) {
@@ -212,7 +277,17 @@ export class AudioPlayer {
         this.rate += (1 + correction - this.rate) * 0.02;
       }
       adjusted = true;
+      // As long without audio as a pause between transmissions (frames that
+      // never came, or input that ran dry): measure the next speech afresh.
+      const silent = Math.max(gap, this.end === undefined ? 0 : now - this.end);
+      if (silent >= PAUSE_SECONDS) this.leveler?.pause();
       let at = this.end === undefined ? NaN : this.end + gap / this.rate;
+      if (gap > 0 && gap <= MAX_GAP_SECONDS) {
+        this.stats.missing += frame.index - this.index - 1;
+      }
+      if (at < now && gap <= MAX_GAP_SECONDS && now - this.end < MAX_GAP_SECONDS) {
+        this.stats.rebuffered++;
+      }
       if (!Number.isFinite(at) || at < now || gap > MAX_GAP_SECONDS) {
         // Start/rebuffer only when input really ran out or a call resumed.
         // Keep any queued tail intact even when the next call has a new origin.
@@ -229,6 +304,7 @@ export class AudioPlayer {
         // Bound exceptional catch-up bursts without stopping scheduled audio.
         // Dropped live-monitor frames must not later reappear as a timed gap.
         this.index = frame.index;
+        this.stats.skipped++;
         continue;
       }
       const buffer = this.context.createBuffer(1, length, sampleRate);

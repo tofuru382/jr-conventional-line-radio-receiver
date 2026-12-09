@@ -291,20 +291,20 @@ for (const sampleRate of [44100, 48000, 96000]) {
         assert.equal(node.playbackRate.value, 1);
         previousEnd = start + node.buffer.length;
         for (const actual of node.buffer.getChannelData(0)) {
-          // Reference a single continuous input timeline, independently of
-          // PCM frame boundaries and the number of output samples per frame.
-          const at = Math.max(0, position);
-          const lower = Math.floor(at);
-          const expected = (input[lower] +
-            (input[lower + 1] - input[lower]) * (at - lower)) / 32768;
+          // Reference the continuous input tone, 32 samples (4 ms) behind,
+          // independently of PCM frame boundaries and the number of output
+          // samples per frame (after the first 8 ms, which fade in).
+          const at = position + 1 - 32;
+          const expected = (8000 * Math.cos((2 * Math.PI * 997 * at) / 8000)) / 32768;
           assert.ok(Number.isFinite(actual));
-          maxError = Math.max(maxError, Math.abs(actual - expected));
+          if (at > 32) maxError = Math.max(maxError, Math.abs(actual - expected));
           position += (8000 * player.rate) / sampleRate;
         }
       }
       nodes.length = 0;
     }
-    assert.ok(maxError < 1e-6, `streaming interpolation error: ${maxError}`);
+    // Within 0.1 % of the tone's amplitude (phase and level).
+    assert.ok(maxError < 0.001 * (8000 / 32768), `streaming interpolation error: ${maxError}`);
     assert.ok(Math.abs(position - (input.length - 1)) < 8000 * 1.005 / sampleRate);
   });
 }
@@ -314,7 +314,69 @@ test("gaps and epoch changes reset interpolation without mixing another call's s
   const positive = frame(0);
   const negative = { ...frame(2), pcm: pcm.map(v => -v) };
   player.enqueue([positive, negative], "a");
-  assert.ok(nodes[1].buffer.getChannelData(0).every(v => v === -8000 / 32768));
+  // After a gap the filter starts from silence: nothing of the earlier
+  // positive frame (it would hold the first 4 ms near +8000), only the
+  // band-limited step's ringing around zero, then the negative level.
+  const level = 8000 / 32768;
+  const after = Array.from(nodes[1].buffer.getChannelData(0));
+  const lead = after.slice(0, 150);
+  assert.ok(Math.abs(lead.reduce((a, v) => a + v, 0) / lead.length) < 0.01 * level);
+  assert.ok(after.every(v => v < 0.15 * level));
+  assert.ok(Math.abs(after.at(-1) + level) < 1e-4);
   player.enqueue([frame(0, 1)], "a");
-  assert.ok(nodes[2].buffer.getChannelData(0).every(v => v === 8000 / 32768));
+  const next = Array.from(nodes[2].buffer.getChannelData(0));
+  assert.ok(next.every(v => v > -0.15 * level));
+  assert.ok(Math.abs(next.at(-1) - level) < 1e-4);
+});
+
+test("speech-band tones keep their level through the resampler and images are removed", () => {
+  for (const hz of [300, 1000, 2000, 3000, 3400]) {
+    const { player, nodes } = setup(48000);
+    const frames = Array.from({ length: 20 }, (_, index) => ({
+      ...frame(index),
+      pcm: Array.from({ length: 320 }, (_, i) =>
+        Math.round(8000 * Math.sin((2 * Math.PI * hz * (index * 320 + i)) / 8000)),
+      ),
+    }));
+    player.enqueue(frames, "a");
+    const out = nodes.flatMap(node => Array.from(node.buffer.getChannelData(0))).slice(4800);
+    const level = (f) => {
+      let re = 0;
+      let im = 0;
+      out.forEach((v, n) => {
+        re += v * Math.cos((2 * Math.PI * f * n) / 48000);
+        im += v * Math.sin((2 * Math.PI * f * n) / 48000);
+      });
+      return (2 * Math.hypot(re, im)) / out.length / (8000 / 32768);
+    };
+    // Linear interpolation: 3 kHz −4.2 dB, 3.4 kHz −5.6 dB.
+    assert.ok(Math.abs(20 * Math.log10(level(hz))) < 0.3, `${hz} Hz: ${level(hz)}`);
+    // The image at 8 kHz − f (linear: 3.4 kHz's at 4.6 kHz only −11 dB).
+    assert.ok(level(8000 - hz) < 0.01, `${hz} Hz image: ${level(8000 - hz)}`);
+  }
+});
+
+test("a channel switch or a stretch without frames measures the next speaker afresh", () => {
+  const loud = Array(320).fill(20000);
+  const quiet = Array(320).fill(1000);
+  const settled = (node) => node.buffer.getChannelData(0).at(-1);
+  // What a quiet first frame plays at with nothing before it.
+  const fresh = setup();
+  fresh.player.leveler = new Leveler();
+  fresh.player.enqueue([{ ...frame(0), pcm: quiet }], "a");
+  const expected = settled(fresh.nodes.at(-1));
+  for (const [name, next] of [
+    // Another channel.
+    ["switch", { ...frame(0, 0, "b"), pcm: quiet }],
+    // Same call, 2 s of frames that never came.
+    ["gap", { ...frame(20 + 50), pcm: quiet }],
+  ]) {
+    const { player, nodes } = setup();
+    player.leveler = new Leveler();
+    player.enqueue(Array.from({ length: 20 }, (_, i) => ({ ...frame(i), pcm: loud })), "a");
+    player.enqueue([next], next.channel);
+    const actual = settled(nodes.at(-1));
+    // Without this the loud speaker's history held it 11 dB down.
+    assert.ok(Math.abs(20 * Math.log10(actual / expected)) < 0.5, `${name}: ${actual} ${expected}`);
+  }
 });

@@ -129,7 +129,9 @@ async function setup(
         },
         start(at) {
           this.at = at;
-          playback.push(this.buffer.getChannelData(0)[0]);
+          // The frame's settled level (the resampler fades in over its
+          // first 4 ms after a start).
+          playback.push(this.buffer.getChannelData(0).at(-1));
         },
       };
       audioSources.push(source);
