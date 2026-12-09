@@ -201,15 +201,92 @@ class PcmResampler {
   }
 }
 
+// Where AudioPlayer's frames go once placed on the audio clock: one
+// AudioBufferSourceNode per frame (any Web Audio engine), or TimedRingSink.
+class NodeSink {
+  constructor(context, destination) {
+    this.context = context;
+    this.destination = destination;
+    this.sources = new Set();
+  }
+  get active() {
+    return this.sources.size !== 0;
+  }
+  /** Room for `length` output samples, to be filled and then committed. */
+  allocate(length) {
+    const buffer = this.context.createBuffer(1, length, this.context.sampleRate);
+    return { data: buffer.getChannelData(0), buffer };
+  }
+  commit(startSample, chunk) {
+    const node = this.context.createBufferSource();
+    node.buffer = chunk.buffer;
+    // Native-rate buffers with integral sample boundaries use the engine's
+    // direct copy path. Fractional phase belongs to our continuous stream.
+    node.connect(this.destination);
+    this.sources.add(node);
+    node.onended = () => {
+      this.sources.delete(node);
+      node.disconnect();
+    };
+    node.start(startSample / this.context.sampleRate);
+  }
+  reset() {
+    for (const node of this.sources) {
+      node.onended = null;
+      node.stop();
+      node.disconnect();
+    }
+    this.sources.clear();
+  }
+}
+
+// The same scheduling through an AudioWorklet (ui/playback-worklet.js): each
+// frame's samples go to the audio thread with the output sample they start
+// at, instead of becoming a node of their own. Nothing is created or
+// collected per frame, and what is queued plays even while the page's
+// thread is busy.
+export class TimedRingSink {
+  /** Loads the worklet; fails where AudioWorklet is unavailable. */
+  static async create(context, destination) {
+    await context.audioWorklet.addModule("playback-worklet.js");
+    const node = new AudioWorkletNode(context, "jr-timed-ring", {
+      numberOfInputs: 0,
+      outputChannelCount: [1],
+    });
+    node.connect(destination);
+    return new TimedRingSink(context, node);
+  }
+  constructor(context, node) {
+    this.context = context;
+    this.node = node;
+    this.end = 0;
+  }
+  get active() {
+    return this.end > this.context.currentTime;
+  }
+  allocate(length) {
+    return { data: new Float32Array(length) };
+  }
+  commit(startSample, chunk) {
+    const samples = chunk.data;
+    this.node.port.postMessage({ type: "write", at: startSample, samples }, [samples.buffer]);
+    this.end = Math.max(this.end, (startSample + samples.length) / this.context.sampleRate);
+  }
+  reset() {
+    this.node.port.postMessage({ type: "reset" });
+    this.end = 0;
+  }
+}
+
 // Schedule on the audio clock. IPC arrival times may jitter; they must never
 // cancel a frame that is still playing. Reset only on an explicit stop/switch
 // or a new decoder epoch.
 export class AudioPlayer {
-  constructor(context, destination) {
+  constructor(context, destination, sink = new NodeSink(context, destination)) {
     this.context = context;
     this.destination = destination;
+    this.sink = sink;
     this.resampler = new PcmResampler(context.sampleRate);
-    this.sources = new Set();
     /** Set to a Leveler to even out the loudness of live audio. */
     this.leveler = null;
     this.clearStats();
@@ -228,16 +305,16 @@ export class AudioPlayer {
   }
 
   get active() {
-    return this.sources.size !== 0;
+    return this.sink.active;
+  }
+
+  /** The nodes still playing (per-node output only). */
+  get sources() {
+    return this.sink.sources ?? new Set();
   }
 
   reset() {
-    for (const node of this.sources) {
-      node.onended = null;
-      node.stop();
-      node.disconnect();
-    }
-    this.sources.clear();
+    this.sink.reset();
     this.channel = undefined;
     this.epoch = undefined;
     this.index = -1;
@@ -307,22 +384,11 @@ export class AudioPlayer {
         this.stats.skipped++;
         continue;
       }
-      const buffer = this.context.createBuffer(1, length, sampleRate);
-      const data = buffer.getChannelData(0);
+      const chunk = this.sink.allocate(length);
       // Level first (8 kHz PCM), then resample continuously to the output.
       const pcm = this.leveler ? this.leveler.process(frame.pcm) : frame.pcm;
-      this.resampler.write(pcm, this.rate, data);
-      const node = this.context.createBufferSource();
-      node.buffer = buffer;
-      // Native-rate buffers with integral sample boundaries use the engine's
-      // direct copy path. Fractional phase belongs to our continuous stream.
-      node.connect(this.destination);
-      this.sources.add(node);
-      node.onended = () => {
-        this.sources.delete(node);
-        node.disconnect();
-      };
-      node.start(startSample / sampleRate);
+      this.resampler.write(pcm, this.rate, chunk.data);
+      this.sink.commit(startSample, chunk);
       this.index = frame.index;
       this.end = end;
     }

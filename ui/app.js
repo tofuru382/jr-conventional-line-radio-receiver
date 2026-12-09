@@ -1,6 +1,6 @@
 import { makeInput, makeTuning } from "./config.mjs";
 import { buildCatalog } from "./presets.mjs";
-import { AudioPlayer, Leveler } from "./audio.mjs";
+import { AudioPlayer, Leveler, TimedRingSink } from "./audio.mjs";
 import { OperationMonitorView } from "./operation-monitor.mjs";
 import { RoutePicker } from "./route-picker.mjs";
 import { friendlyError } from "./errors.mjs";
@@ -216,7 +216,7 @@ async function playTestSound() {
     return;
   }
   if (!context) {
-    context = new AudioContext();
+    context = newAudioContext();
     gain = context.createGain();
     gain.connect(context.destination);
     audioPlayer = new AudioPlayer(context, gain);
@@ -1540,13 +1540,32 @@ $("save-toggle").addEventListener("click", async () => {
 function resetAudio() {
   audioPlayer?.reset();
 }
+function newAudioContext() {
+  try {
+    return new AudioContext({ latencyHint: "playback" });
+  } catch {
+    return new AudioContext();
+  }
+}
 async function prepareAudio() {
   if (nativeAudio || !$("listen").checked) return;
   if (!context) {
-    context = new AudioContext();
+    // Live monitoring already keeps 0.44 s queued: the engine may use its
+    // larger, power-saving buffers.
+    context = newAudioContext();
     gain = context.createGain();
     gain.connect(context.destination);
     audioPlayer = new AudioPlayer(context, gain);
+    // Hand the frames to the audio thread when AudioWorklet is available;
+    // until it has loaded (or where it cannot), one node per frame.
+    if (context.audioWorklet)
+      TimedRingSink.create(context, gain)
+        .then((sink) => {
+          if (!audioPlayer || audioPlayer.context !== context) return;
+          audioPlayer.reset();
+          audioPlayer.sink = sink;
+        })
+        .catch((e) => console.warn("AudioWorklet unavailable", e));
   }
   applyLeveling();
   gain.gain.value = Number($("volume").value) / 100;

@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { AudioPlayer, Leveler } from "../../ui/audio.mjs";
+import { AudioPlayer, Leveler, TimedRingSink } from "../../ui/audio.mjs";
 
 const pcm = Array(320).fill(8000);
 const frame = (index, epoch = 0, channel = "a") => ({ channel, epoch, index, pcm });
@@ -379,4 +379,29 @@ test("a channel switch or a stretch without frames measures the next speaker afr
     // Without this the loud speaker's history held it 11 dB down.
     assert.ok(Math.abs(20 * Math.log10(actual / expected)) < 0.5, `${name}: ${actual} ${expected}`);
   }
+});
+
+test("the worklet output receives each frame at the sample the node output would start it", () => {
+  const nodes = setup().nodes;
+  const reference = setup();
+  reference.player.enqueue(burst(0, 3), "a");
+  const posted = [];
+  const context = { ...reference.context, currentTime: 0 };
+  const port = { postMessage: (message, transfer) => posted.push({ message, transfer }) };
+  const sink = new TimedRingSink(context, { port });
+  const player = new AudioPlayer(context, {}, sink);
+  player.enqueue(burst(0, 3), "a");
+  const writes = posted.filter((p) => p.message.type === "write");
+  assert.equal(writes.length, 3);
+  assert.equal(nodes.length, 0);
+  for (const [i, { message, transfer }] of writes.entries()) {
+    const node = reference.nodes[i];
+    assert.equal(message.at, Math.round(node.at * 48000));
+    assert.deepEqual(Array.from(message.samples), Array.from(node.buffer.getChannelData(0)));
+    // The samples move to the audio thread instead of being copied.
+    assert.equal(transfer[0], message.samples.buffer);
+  }
+  assert.equal(player.active, true);
+  player.enqueue([frame(0, 1)], "a");
+  assert.ok(posted.some((p) => p.message.type === "reset"));
 });
