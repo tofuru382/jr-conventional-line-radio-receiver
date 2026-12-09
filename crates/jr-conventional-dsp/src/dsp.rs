@@ -74,13 +74,44 @@ fn arms(taps: &[f32], phases: usize) -> Vec<Vec<f32>> {
     result
 }
 
+type Arms = std::sync::Arc<Vec<Vec<f32>>>;
+
+/// Resampler arms for one input rate, computed once per process: every
+/// channel (and every restart after a discontinuity) at that rate shares them.
+fn resampler_arms(input_rate: f64, count: usize, rate: f64) -> Arms {
+    use std::{
+        collections::HashMap,
+        sync::{Mutex, OnceLock},
+    };
+    static CACHE: OnceLock<Mutex<HashMap<u64, Arms>>> = OnceLock::new();
+    let mut cache = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache
+        .entry(input_rate.to_bits())
+        .or_insert_with(|| {
+            let mut prototype = low_pass(
+                32 * count + 1,
+                4200.0_f64.min(0.45 * rate.min(19200.0)),
+                32.0 * rate,
+            );
+            prototype.pop();
+            for tap in &mut prototype {
+                *tap *= 32.0;
+            }
+            std::sync::Arc::new(arms(&prototype, 32))
+        })
+        .clone()
+}
+
 struct Resampler {
     decimation: usize,
     integrators: [i64; 6],
     delays: [i64; 6],
     cic_scale: f64,
     counter: usize,
-    arms: Vec<Vec<f32>>,
+    arms: Arms,
     ring: Vec<Complex32>,
     half: i64,
     step: f64,
@@ -96,22 +127,13 @@ impl Resampler {
         let rate = input_rate / d;
         let count = ((0.0015 * rate).round() as usize).max(8);
         let half = count / 2;
-        let mut prototype = low_pass(
-            32 * count + 1,
-            4200.0_f64.min(0.45 * rate.min(19200.0)),
-            32.0 * rate,
-        );
-        prototype.pop();
-        for tap in &mut prototype {
-            *tap *= 32.0;
-        }
         Self {
             decimation,
             integrators: [0; 6],
             delays: [0; 6],
             cic_scale: 1.0 / (32768.0 * d * d * d),
             counter: 0,
-            arms: arms(&prototype, 32),
+            arms: resampler_arms(input_rate, count, rate),
             ring: vec![Complex32::default(); count + 16],
             half: half as i64,
             step: rate / 19200.0,
@@ -180,8 +202,8 @@ impl Resampler {
 }
 
 struct ClockRecovery {
-    arms: Vec<Vec<f32>>,
-    derivatives: Vec<Vec<f32>>,
+    arms: Arms,
+    derivatives: Arms,
     ring: [Complex32; 256],
     start: usize,
     count: usize,
@@ -193,19 +215,27 @@ struct ClockRecovery {
 
 impl ClockRecovery {
     fn new() -> Self {
-        let taps = root_raised_cosine(1024, 128.0, 32.0);
-        let mut derivatives = vec![0.0_f32; taps.len()];
-        let mut sum = 0.0_f32;
-        for i in 0..taps.len() - 2 {
-            derivatives[i + 1] = taps[i + 2] - taps[i];
-            sum += derivatives[i + 1].abs();
-        }
-        for value in &mut derivatives {
-            *value *= 32.0 / sum;
-        }
+        // The matched filter does not depend on the input rate: build it once.
+        static FILTERS: std::sync::OnceLock<(Arms, Arms)> = std::sync::OnceLock::new();
+        let (taps, derivatives) = FILTERS.get_or_init(|| {
+            let taps = root_raised_cosine(1024, 128.0, 32.0);
+            let mut derivatives = vec![0.0_f32; taps.len()];
+            let mut sum = 0.0_f32;
+            for i in 0..taps.len() - 2 {
+                derivatives[i + 1] = taps[i + 2] - taps[i];
+                sum += derivatives[i + 1].abs();
+            }
+            for value in &mut derivatives {
+                *value *= 32.0 / sum;
+            }
+            (
+                std::sync::Arc::new(arms(&taps, 32)),
+                std::sync::Arc::new(arms(&derivatives, 32)),
+            )
+        });
         Self {
-            arms: arms(&taps, 32),
-            derivatives: arms(&derivatives, 32),
+            arms: taps.clone(),
+            derivatives: derivatives.clone(),
             ring: [Complex32::default(); 256],
             start: 0,
             count: 0,
@@ -297,6 +327,7 @@ impl ClockRecovery {
 // time-varying simulcast ISI) see the same matched-filter output; each loop
 // follows its own channel estimate. Both decision streams leave at the same
 // latency and the frame decoders use whichever passes their checks.
+#[derive(Clone)]
 struct Carrier {
     phase: f64,
     frequency: f64,
@@ -372,6 +403,11 @@ impl SymbolChain {
         }
     }
 
+    /// `samples` passed without being processed (see [`Demodulator::skip`]).
+    fn age(&mut self, samples: usize) {
+        self.reference_peak *= 0.99995_f32.powi(samples.min(1 << 20) as i32);
+    }
+
     fn process(&mut self, value: Complex32) -> Option<[(u8, [u8; 2]); 2]> {
         self.agc[self.head] = value;
         self.head = (self.head + 1) % self.agc.len();
@@ -435,7 +471,18 @@ pub struct Demodulator {
     step_imaginary: f64,
     renormalize: usize,
     pub failed: bool,
+    alternate_wanted: bool,
+    alternate_active: bool,
+    // Summed power and count of channel-filtered samples since last read.
+    channel_power: (f64, u64),
+    // Channel-filtered samples (19.2 kS/s) not demodulated yet.
+    filtered: Vec<Complex32>,
+    // Skipped filtered samples short of a whole symbol period.
+    skip_carry: usize,
 }
+
+/// Channel-filtered samples per symbol.
+const SAMPLES_PER_SYMBOL: usize = 4;
 
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug, PartialEq)]
@@ -460,7 +507,39 @@ impl Demodulator {
             step_imaginary: angle.sin(),
             renormalize: 0,
             failed: false,
+            alternate_wanted: false,
+            alternate_active: false,
+            channel_power: (0.0, 0),
+            filtered: Vec::new(),
+            skip_carry: 0,
         }
+    }
+
+    /// Filtered samples (19.2 kS/s) waiting for [`Self::demodulate_dual`] or
+    /// [`Self::skip`], oldest first.
+    pub fn pending(&self) -> &[Complex32] {
+        &self.filtered
+    }
+
+    /// Drops the filtered samples before the last `keep` without
+    /// demodulating them (nothing on the channel) and returns how many
+    /// symbol periods they spanned, which the frame synchronizers skip too.
+    /// Clock, equalizer and carrier keep their state; the decaying AGC
+    /// reference ages as if the samples had passed through.
+    pub fn skip(&mut self, keep: usize) -> u64 {
+        let dropped = self.filtered.len().saturating_sub(keep);
+        self.filtered.drain(..dropped);
+        self.symbols.age(dropped);
+        let total = self.skip_carry + dropped;
+        self.skip_carry = total % SAMPLES_PER_SYMBOL;
+        (total / SAMPLES_PER_SYMBOL) as u64
+    }
+
+    /// Mean power of the channel-filtered signal since the last call (dB
+    /// relative to full-scale IQ), or `None` if no sample was filtered.
+    pub fn take_channel_power_db(&mut self) -> Option<f64> {
+        let (sum, count) = std::mem::take(&mut self.channel_power);
+        (count > 0).then(|| 10.0 * (sum / count as f64).max(1e-12).log10())
     }
 
     /// JR-CLRR: moves the mixer to `offset` Hz without resetting anything.
@@ -474,9 +553,39 @@ impl Demodulator {
 
     /// Also run the alternate (drift RLS) detector; see [`Self::process_dual`].
     pub fn enable_alternate(&mut self) {
+        self.alternate_wanted = true;
         if self.symbols.alternate.is_none() {
             self.symbols.alternate = Some(Carrier::new(Tracking::Drift));
         }
+        self.alternate_active = true;
+    }
+
+    /// With [`crate::tuning::Alternate::Gated`], run the enabled alternate
+    /// detector only while `active` (the caller sees a signal). While idle,
+    /// the alternate stream repeats the primary one, which keeps both on the
+    /// same symbols; on resuming, the alternate detector starts as a copy of
+    /// the primary one (its survivors and channel estimates), so it needs no
+    /// training and its decisions stay aligned.
+    pub fn set_alternate_active(&mut self, active: bool) {
+        let active = match crate::tuning::alternate() {
+            crate::tuning::Alternate::Always => true,
+            crate::tuning::Alternate::Off => false,
+            crate::tuning::Alternate::Gated => active,
+        };
+        if !self.alternate_wanted || active == self.alternate_active {
+            return;
+        }
+        self.alternate_active = active;
+        self.symbols.alternate = active.then(|| {
+            let mut copy = self.symbols.carrier.clone();
+            copy.sequence = copy.sequence.retracked(Tracking::Drift);
+            copy
+        });
+    }
+
+    /// Whether the alternate detector currently runs.
+    pub fn alternate_running(&self) -> bool {
+        self.symbols.alternate.is_some()
     }
 
     pub fn process(&mut self, input: &[Complex32], output: &mut [u8]) -> usize {
@@ -517,12 +626,40 @@ impl Demodulator {
         })
     }
 
-    fn run(
-        &mut self,
-        input: &[Complex32],
-        mut sink: impl FnMut(usize, [(u8, [u8; 2]); 2]),
-    ) -> usize {
+    /// Primary and alternate decision streams, as [`Self::process_dual`],
+    /// for everything filtered so far (see [`Self::filter`]).
+    pub fn demodulate_dual(&mut self, output: [&mut [u8]; 2], soft: [&mut [[u8; 2]]; 2]) -> usize {
+        let [first, second] = output;
+        let [first_soft, second_soft] = soft;
+        self.demodulate(|written, streams| {
+            first[written] = streams[0].0;
+            first_soft[written] = streams[0].1;
+            second[written] = streams[1].0;
+            second_soft[written] = streams[1].1;
+        })
+    }
+
+    fn run(&mut self, input: &[Complex32], sink: impl FnMut(usize, [(u8, [u8; 2]); 2])) -> usize {
+        self.filter(input);
+        self.demodulate(sink)
+    }
+
+    fn demodulate(&mut self, mut sink: impl FnMut(usize, [(u8, [u8; 2]); 2])) -> usize {
         let mut written = 0;
+        for value in self.filtered.drain(..) {
+            if let Some(streams) = self.symbols.process(value) {
+                sink(written, streams);
+                written += 1;
+            }
+        }
+        written
+    }
+
+    /// The cheap first stage: mixes `input` to the channel and filters it,
+    /// keeping the result for [`Self::demodulate_dual`] or [`Self::skip`].
+    /// Returns how many filtered samples it added.
+    pub fn filter(&mut self, input: &[Complex32]) -> usize {
+        let before = self.filtered.len();
         for sample in input {
             let real = sample.real as f64 * self.oscillator_real
                 - sample.imaginary as f64 * self.oscillator_imaginary;
@@ -550,15 +687,16 @@ impl Demodulator {
                     imaginary
                 }) as f32,
             };
-            let symbols = &mut self.symbols;
+            let filtered = &mut self.filtered;
+            let power = &mut self.channel_power;
             self.resampler.process(sample, &mut |value| {
-                if let Some(streams) = symbols.process(value) {
-                    sink(written, streams);
-                    written += 1;
-                }
+                power.0 += value.real as f64 * value.real as f64
+                    + value.imaginary as f64 * value.imaginary as f64;
+                power.1 += 1;
+                filtered.push(value);
             });
         }
-        written
+        self.filtered.len() - before
     }
 
     pub fn read_signal(&self, output: &mut [Complex32]) -> (usize, f64) {
@@ -693,5 +831,54 @@ mod tests {
             centred.frequency_offset_hz
         );
         assert_eq!(centred.locked_symbols - before, processed);
+    }
+
+    #[test]
+    fn two_stages_demodulate_as_one_and_skipping_counts_symbols() {
+        let taps = root_raised_cosine(81, 4.0, 4.0);
+        let mut input = vec![Complex32::default(); 3000 * 4 + taps.len()];
+        let mut rng = 0x1357_2468_u32;
+        for i in 0..3000 {
+            rng ^= rng << 13;
+            rng ^= rng >> 17;
+            rng ^= rng << 5;
+            let angle = (rng >> 30) as f64 * PI / 2.0 + PI / 4.0 + i as f64 * PI / 4.0;
+            for (j, &tap) in taps.iter().enumerate() {
+                input[i * 4 + j].real += angle.cos() as f32 * tap;
+                input[i * 4 + j].imaginary += angle.sin() as f32 * tap;
+            }
+        }
+        let run = |two_stage: bool| {
+            let mut demodulator = Demodulator::new(19200.0, 0.0, 0);
+            demodulator.enable_alternate();
+            let mut out = Vec::new();
+            for block in input.chunks(777) {
+                let mut bits = [vec![0; 800], vec![0; 800]];
+                let mut soft = [vec![[0; 2]; 800], vec![[0; 2]; 800]];
+                let [b0, b1] = &mut bits;
+                let [s0, s1] = &mut soft;
+                let count = if two_stage {
+                    demodulator.filter(block);
+                    demodulator.demodulate_dual([b0, b1], [s0, s1])
+                } else {
+                    demodulator.process_dual(block, [b0, b1], [s0, s1])
+                };
+                out.extend((0..count).map(|i| (bits[0][i], bits[1][i], soft[0][i], soft[1][i])));
+            }
+            out
+        };
+        let one = run(false);
+        assert!(one.len() > 2900);
+        assert_eq!(one, run(true));
+        // Skipped samples count as whole symbols, the remainder carried over.
+        let mut demodulator = Demodulator::new(19200.0, 0.0, 0);
+        let filtered = demodulator.filter(&input[..1000]);
+        assert!(filtered > 900);
+        assert_eq!(demodulator.skip(10), (filtered as u64 - 10) / 4);
+        assert_eq!(demodulator.pending().len(), 10);
+        let more = demodulator.filter(&input[1000..1100]);
+        assert_eq!(more, 100);
+        let carried = (filtered - 10) % 4;
+        assert_eq!(demodulator.skip(0), (carried as u64 + 110) / 4);
     }
 }

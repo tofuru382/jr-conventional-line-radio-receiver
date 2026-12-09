@@ -4,11 +4,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
-import android.content.BroadcastReceiver
-import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.Handler
@@ -31,12 +28,13 @@ class ReceiverService : Service() {
 
   // Built-in driver: while a session waits for the dongle (it dropped off USB
   // and came back), hand it over again, also with the app in the background.
-  // Every second, so a dongle that settled is opened soon after.
+  // Every second, and right when a settling dongle may be opened (the
+  // second's wait came on top of it).
   private val usbWatch =
     object : Runnable {
       override fun run() {
         if (UsbDongle.sessionWantsDevice()) UsbDongle.request(this@ReceiverService)
-        handler.postDelayed(this, 1000)
+        handler.postDelayed(this, UsbDongle.askAgainIn())
       }
     }
 
@@ -57,40 +55,7 @@ class ReceiverService : Service() {
       }
     }
 
-  // While receiving, a timestamp every 30 s: a run the phone killed leaves
-  // the last one behind (see [lastKill]).
-  private val heartbeat =
-    object : Runnable {
-      override fun run() {
-        prefs(this@ReceiverService).edit().putLong(KEY_ALIVE, System.currentTimeMillis()).apply()
-        handler.postDelayed(this, 30000)
-      }
-    }
-
-  // Screen on/off in the connection log: whether reception stops with the
-  // screen, not with the app leaving the screen.
-  private val screen =
-    object : BroadcastReceiver() {
-      override fun onReceive(context: Context, intent: Intent) {
-        val on = intent.action == Intent.ACTION_SCREEN_ON
-        UsbDongle.note("Android: 画面が${if (on) "つきました" else "消えました"}")
-      }
-    }
-  private var screenWatched = false
-
   override fun onBind(intent: Intent?): IBinder? = null
-
-  override fun onTaskRemoved(rootIntent: Intent?) {
-    UsbDongle.note("Android: アプリが最近のアプリ一覧から消されました（受信は続けます）")
-    super.onTaskRemoved(rootIntent)
-  }
-
-  override fun onTrimMemory(level: Int) {
-    super.onTrimMemory(level)
-    if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
-      UsbDongle.note("Android: メモリが足りないと通知されました（レベル $level）")
-    }
-  }
 
   override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
     if (intent?.action == ACTION_STOP) {
@@ -105,14 +70,33 @@ class ReceiverService : Service() {
       stopSelf()
       return START_NOT_STICKY
     }
-    val type =
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-      } else {
-        0
-      }
+    // Playing the monitor and driving a USB dongle (or a network tuner):
+    // both describe this service; the second also covers receiving with the
+    // monitor muted. Its prerequisite is met by CHANGE_NETWORK_STATE (and,
+    // for the built-in driver, the USB permission). Should a phone refuse
+    // the combination, media playback alone is used as before.
     shown = ""
-    ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(null), type)
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      try {
+        ServiceCompat.startForeground(
+          this,
+          NOTIFICATION_ID,
+          notification(null),
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK or
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+        )
+      } catch (e: RuntimeException) {
+        ServiceCompat.startForeground(
+          this,
+          NOTIFICATION_ID,
+          notification(null),
+          ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK,
+        )
+      }
+    } else {
+      ServiceCompat.startForeground(this, NOTIFICATION_ID, notification(null), 0)
+    }
+    watchThermal()
     if (wakeLock == null) {
       val power = getSystemService(Context.POWER_SERVICE) as PowerManager
       wakeLock =
@@ -122,45 +106,44 @@ class ReceiverService : Service() {
         }
     }
     handler.removeCallbacks(usbWatch)
-    handler.postDelayed(usbWatch, 2000)
+    // A start whose dongle was settling waited 2 s here for the first ask.
+    handler.postDelayed(usbWatch, UsbDongle.askAgainIn())
     handler.removeCallbacks(bandUpdate)
     handler.postDelayed(bandUpdate, 1000)
-    if (!running) {
-      running = true
-      UsbDongle.note("Android: バックグラウンド受信を開始しました（電池の最適化 ${if (batteryRestricted(this)) "あり" else "なし"}）")
-      val now = System.currentTimeMillis()
-      prefs(this).edit().putLong(KEY_SINCE, now).putLong(KEY_ALIVE, now).apply()
-    }
-    handler.removeCallbacks(heartbeat)
-    handler.postDelayed(heartbeat, 30000)
-    if (!screenWatched) {
-      screenWatched = true
-      ContextCompat.registerReceiver(
-        this,
-        screen,
-        IntentFilter().apply {
-          addAction(Intent.ACTION_SCREEN_ON)
-          addAction(Intent.ACTION_SCREEN_OFF)
-        },
-        ContextCompat.RECEIVER_NOT_EXPORTED,
-      )
-    }
     // Reception cannot resume on its own after the process is killed.
     return START_NOT_STICKY
   }
 
+  // A hot phone throttles its CPU and then cuts USB power; past "severe",
+  // the receiver pauses its second (drift-tracking) detector on every channel.
+  private var thermalListener: Any? = null
+
+  private fun watchThermal() {
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || thermalListener != null) return
+    val power = getSystemService(Context.POWER_SERVICE) as PowerManager
+    val listener =
+      PowerManager.OnThermalStatusChangedListener { status ->
+        val hot = status >= PowerManager.THERMAL_STATUS_SEVERE
+        try {
+          NativeBand.setPowerSaving(hot)
+        } catch (e: UnsatisfiedLinkError) {
+          // The library is always loaded while the service runs.
+        }
+      }
+    power.addThermalStatusListener(ContextCompat.getMainExecutor(this), listener)
+    thermalListener = listener
+  }
+
   override fun onDestroy() {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+      (thermalListener as? PowerManager.OnThermalStatusChangedListener)?.let {
+        (getSystemService(Context.POWER_SERVICE) as PowerManager).removeThermalStatusListener(it)
+      }
+    }
+    thermalListener = null
+    AudioRoute.release(this)
     handler.removeCallbacks(usbWatch)
     handler.removeCallbacks(bandUpdate)
-    handler.removeCallbacks(heartbeat)
-    if (screenWatched) {
-      unregisterReceiver(screen)
-      screenWatched = false
-    }
-    // Stopped normally: no killed run to report at the next start.
-    running = false
-    prefs(this).edit().remove(KEY_SINCE).remove(KEY_ALIVE).apply()
-    UsbDongle.note("Android: バックグラウンド受信を終了しました")
     wakeLock?.let { if (it.isHeld) it.release() }
     wakeLock = null
     super.onDestroy()
@@ -219,36 +202,6 @@ class ReceiverService : Service() {
     private const val CHANNEL_ID = "receiving"
     private const val NOTIFICATION_ID = 1
     private const val ACTION_STOP = "io.jrradio.receiver.STOP"
-    private const val KEY_SINCE = "receiving_since"
-    private const val KEY_ALIVE = "receiving_alive"
-
-    /** True while this process runs the service. */
-    @Volatile var running = false
-      private set
-
-    private fun prefs(context: Context) =
-      context.getSharedPreferences("background", Context.MODE_PRIVATE)
-
-    /** Whether Android may stop the app in the background to save battery. */
-    fun batteryRestricted(context: Context): Boolean {
-      val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
-      return !power.isIgnoringBatteryOptimizations(context.packageName)
-    }
-
-    /**
-     * A run the phone killed while receiving (the service never stopped):
-     * "<start ms>\t<last sign of life ms>", or "". Read once, at the start
-     * of the next process.
-     */
-    fun lastKill(context: Context): String {
-      if (running) return ""
-      val prefs = prefs(context)
-      val since = prefs.getLong(KEY_SINCE, 0)
-      if (since == 0L) return ""
-      val alive = prefs.getLong(KEY_ALIVE, since)
-      prefs.edit().remove(KEY_SINCE).remove(KEY_ALIVE).apply()
-      return "$since\t$alive"
-    }
 
     fun start(context: Context) {
       ContextCompat.startForegroundService(context, Intent(context, ReceiverService::class.java))

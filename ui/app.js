@@ -1,4 +1,4 @@
-import { makeInput } from "./config.mjs";
+import { makeInput, makeTuning } from "./config.mjs";
 import { buildCatalog } from "./presets.mjs";
 import { AudioPlayer, Leveler } from "./audio.mjs";
 import { OperationMonitorView } from "./operation-monitor.mjs";
@@ -18,7 +18,105 @@ const androidDriver = { host: "127.0.0.1", port: "1234" };
 let nativeAudio = false,
   nativeMonitorState = "",
   serviceReceiving = false;
+// Monitor audio pushed by the receiver as it is decoded (see
+// subscribe_monitor_audio): it keeps flowing while the page's timers are
+// throttled (Android in the background, a minimized window). Polling then
+// carries status only.
+let pushedAudio = false,
+  pushState = "";
+async function startAudioPush() {
+  const Channel = window.__TAURI__?.core?.Channel;
+  if (!native || !Channel) return;
+  const channel = new Channel();
+  channel.onmessage = (message) => {
+    const chosen = message.channel;
+    if (
+      $("auto-select").checked &&
+      chosen &&
+      chosen !== selected &&
+      channels.some((c) => c.id === chosen)
+    )
+      select(chosen);
+    if (running) play(message.frames);
+  };
+  try {
+    await invoke("subscribe_monitor_audio", { channel });
+    pushedAudio = true;
+    syncAudioPush();
+  } catch {
+    pushedAudio = false;
+  }
+}
+function syncAudioPush() {
+  if (!pushedAudio) return;
+  const settings = {
+    enabled: running && $("listen").checked && !nativeAudio,
+    selected: selected || null,
+    automatic: $("auto-select").checked,
+  };
+  const next = JSON.stringify(settings);
+  if (next === pushState) return;
+  pushState = next;
+  invoke("set_monitor_push", { settings }).catch(() => {
+    pushState = "";
+  });
+}
+// Android: the audio focus follows "listen" while receiving (see
+// AudioRoute.kt), so a phone call can pause the live audio.
+let routeListening = false,
+  route = null;
+function syncAudioRoute() {
+  if (!platform.android || !window.JrAndroid?.setListening) return;
+  const listening = running && $("listen").checked;
+  if (listening === routeListening) return;
+  routeListening = listening;
+  window.JrAndroid.setListening(listening);
+}
+// Whether audio may play now. Only the mute button turns "listen" off: a
+// phone call pauses the live audio until it ends, and nothing else (unplugged
+// headphones, another app playing) mutes it.
+// The recordings player plays in this same WebView, yet Android hands it the
+// audio focus as if it were another app. That must not pause the live audio;
+// the focus is taken back once the recording stops, so a phone call later
+// still pauses. A recording paused while the app is in the background was
+// most likely paused by another app taking the audio: that app keeps it.
+const OWN_PLAYBACK_GRACE_MS = 3000;
+let ownPlayback = false,
+  ownPlaybackEnded = -Infinity;
+function ownPlaybackRecent() {
+  return ownPlayback || performance.now() - ownPlaybackEnded < OWN_PLAYBACK_GRACE_MS;
+}
+function ownPlaybackStopped(event) {
+  if (!ownPlayback) return;
+  ownPlayback = false;
+  ownPlaybackEnded = performance.now();
+  if (!platform.android) return;
+  if (event.type === "pause" && document.visibilityState === "hidden") return;
+  window.JrAndroid?.reclaimAudioFocus?.();
+}
+$("recordings-player").addEventListener("play", () => {
+  ownPlayback = true;
+});
+for (const type of ["pause", "ended", "emptied", "error"])
+  $("recordings-player").addEventListener(type, ownPlaybackStopped);
+function audioRouteOpen() {
+  if (!platform.android || !window.JrAndroid?.audioRoute) return true;
+  let next;
+  try {
+    next = JSON.parse(window.JrAndroid.audioRoute());
+  } catch {
+    return true;
+  }
+  route = next;
+  if (next.focus === "transient" && !ownPlaybackRecent()) {
+    resetAudio();
+    return false;
+  }
+  return true;
+}
 function syncNativeMonitor() {
+  syncAudioPush();
+  syncAudioRoute();
   if (!nativeAudio) return;
   const settings = {
     enabled: running && $("listen").checked,
@@ -31,8 +129,9 @@ function syncNativeMonitor() {
   if (next === nativeMonitorState) return;
   nativeMonitorState = next;
   invoke("set_native_monitor", { settings }).catch((e) => {
+    // Sent again with the next change; nothing for the screen.
     nativeMonitorState = "";
-    fail(e);
+    console.warn(e);
   });
 }
 // Three rising tones through the chosen output, so the playback path can be
@@ -364,6 +463,193 @@ $("recordings-sort").addEventListener("change", () => {
   resetRecordingsPaging();
   renderRecordings();
 });
+// Diagnostic IQ captures (desktop and Android): the raw band for 10 or
+// 30 s, saved to the recordings folder's IQ subfolder; the IQ WAV input
+// replays them.
+let iqCapture = null,
+  iqFiles = [],
+  iqMessage = "",
+  iqDeleteArmed = null;
+const IQ_SHOWN = 5;
+function iqDirectory() {
+  return $("record-directory").value.trim() || null;
+}
+function megabytes(bytes) {
+  return bytes >= 100e6 ? `${Math.round(bytes / 1e6)} MB` : `${(bytes / 1e6).toFixed(1)} MB`;
+}
+// Captures replay through the IQ WAV input, which Android does not have:
+// there they are kept to be sent on for analysis.
+function iqReplayable() {
+  return Boolean($("input-kind").querySelector('option[value="wave"]'));
+}
+function renderIqCapture() {
+  const receiving = running && lastSnapshot?.state === "receiving";
+  // A capture asked for (one of a call does not hold the button).
+  const saving = iqCapture?.state === "saving" && !iqCapture.auto;
+  $("iq-capture").disabled = !native || busy || !receiving || saving;
+  $("iq-seconds").disabled = !native || saving;
+  $("iq-capture").textContent = saving ? "保存中…" : "IQ を保存";
+  const c = iqCapture;
+  const status = iqMessage
+    ? iqMessage
+    : !c
+      ? ""
+      : c.state === "saving" && c.auto
+        ? `通話の IQ を保存中…（${Math.floor(c.written_seconds)} 秒）`
+        : c.state === "saving"
+          ? `保存中… 残り ${Math.max(0, Math.ceil(c.seconds - c.written_seconds))} 秒`
+          : c.state === "saved"
+            ? `${c.auto ? "通話の IQ を" : ""}保存しました（${c.written_seconds.toFixed(0)} 秒・${megabytes(c.bytes)}）${c.message ? `：${c.message}` : ""}${c.path ? ` 保存先：${c.path}` : ""}`
+            : c.message || "IQ を保存できませんでした";
+  const iqStatus = $("iq-capture-status");
+  iqStatus.classList.toggle("field-error", Boolean(iqMessage && iqMessage !== "削除しました" && !iqMessage.startsWith("入力を")) || Boolean(c && c.state !== "saving" && c.state !== "saved"));
+  if ($("iq-capture-status").textContent !== status) $("iq-capture-status").textContent = status;
+  for (const replay of $("iq-files").querySelectorAll(".iq-replay")) {
+    replay.disabled = running || busy;
+    replay.title = running ? "受信を停止してから選んでください" : "";
+  }
+}
+// From each snapshot: progress, and the file list once a capture ends.
+function noteIqCapture(next) {
+  // (A call's capture can be followed at once by the next call's.)
+  const finished = iqCapture?.state === "saving" && next && (next.state !== "saving" || next.path !== iqCapture.path);
+  iqCapture = next ?? iqCapture;
+  if (finished) void refreshIqFiles();
+}
+$("iq-seconds").addEventListener("change", renderIqCapture);
+// Calls' IQ saved automatically (off unless turned on: the files are large).
+const iqOnCallsKey = "jr-clrr.iqOnCalls";
+try {
+  $("iq-on-calls").checked = localStorage.getItem(iqOnCallsKey) === "on";
+} catch {
+  // Not persisted; off by default.
+}
+function applyIqOnCalls() {
+  if (!native) return;
+  invoke("set_iq_on_calls", { enabled: $("iq-on-calls").checked, directory: iqDirectory() }).catch((e) => {
+    iqMessage = friendlyError(e);
+    renderIqCapture();
+  });
+}
+$("iq-on-calls").addEventListener("change", () => {
+  try {
+    localStorage.setItem(iqOnCallsKey, $("iq-on-calls").checked ? "on" : "off");
+  } catch {
+    // The choice still applies now.
+  }
+  iqMessage = "";
+  applyIqOnCalls();
+  renderIqCapture();
+});
+$("record-directory").addEventListener("change", applyIqOnCalls);
+$("iq-capture").addEventListener("click", async () => {
+  iqMessage = "";
+  $("iq-capture").disabled = true;
+  try {
+    const path = await invoke("capture_iq", {
+      directory: iqDirectory(),
+      seconds: Number($("iq-seconds").value),
+    });
+    iqCapture = {
+      state: "saving",
+      path,
+      message: null,
+      seconds: Number($("iq-seconds").value),
+      written_seconds: 0,
+      bytes: 0,
+    };
+  } catch (e) {
+    iqMessage = friendlyError(e);
+  }
+  renderIqCapture();
+});
+// "20261123T061112Z" in the name, as Japan time.
+function iqTime(file) {
+  const m = /^iq-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z/.exec(file.name);
+  const date = m
+    ? new Date(Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]))
+    : file.modified
+      ? new Date(file.modified * 1000)
+      : null;
+  return date ? jstTime.format(date) : file.name;
+}
+function iqCenterHz(file) {
+  const m = /-(\d+)Hz-(\d+)\.wav$/i.exec(file.name);
+  return m ? { center: Number(m[1]), rate: Number(m[2]) } : null;
+}
+function replayButton(file, info) {
+  const replay = el("button", "この IQ で受信", "iq-replay");
+  replay.type = "button";
+  replay.disabled = running || busy;
+  replay.title = running ? "受信を停止してから選んでください" : "";
+  replay.addEventListener("click", () => {
+    $("input-kind").value = "wave";
+    $("input-kind").dispatchEvent(new Event("change"));
+    $("path").value = file.path;
+    $("path").dispatchEvent(new Event("input"));
+    $("path").dispatchEvent(new Event("change"));
+    if (info) {
+      $("center").value = (info.center / 1e6).toFixed(6);
+      $("center").dispatchEvent(new Event("input"));
+      $("center").dispatchEvent(new Event("change"));
+    }
+    iqMessage = "入力を「IQ WAV ファイル」に切り替えました。受信を開始すると再生します。";
+    renderIqCapture();
+  });
+  return replay;
+}
+function renderIqFiles() {
+  const list = $("iq-files");
+  list.replaceChildren();
+  for (const file of iqFiles.slice(0, IQ_SHOWN)) {
+    const info = iqCenterHz(file);
+    const row = el("div", undefined, "iq-file");
+    row.append(
+      el(
+        "span",
+        `${iqTime(file)}　${info ? `${(info.center / 1e6).toFixed(6)} MHz・${(info.rate / 1000).toLocaleString()} kS/s・` : ""}${megabytes(file.bytes)}`,
+        "iq-file-name",
+      ),
+    );
+    if (iqReplayable()) row.append(replayButton(file, info));
+    const remove = el("button", iqDeleteArmed === file.path ? "もう一度押すと削除" : "削除");
+    remove.type = "button";
+    remove.addEventListener("click", async () => {
+      if (iqDeleteArmed !== file.path) {
+        iqDeleteArmed = file.path;
+        renderIqFiles();
+        setTimeout(() => {
+          if (iqDeleteArmed !== file.path) return;
+          iqDeleteArmed = null;
+          renderIqFiles();
+        }, 4000);
+        return;
+      }
+      iqDeleteArmed = null;
+      try {
+        await invoke("delete_iq_capture", { path: file.path, directory: iqDirectory() });
+        iqMessage = "削除しました";
+      } catch (e) {
+        iqMessage = friendlyError(e);
+      }
+      await refreshIqFiles();
+      renderIqCapture();
+    });
+    row.append(remove);
+    list.append(row);
+  }
+  if (iqFiles.length > IQ_SHOWN)
+    list.append(el("p", `ほか ${iqFiles.length - IQ_SHOWN} 件（保存先の IQ フォルダーにあります）`, "field-hint"));
+}
+async function refreshIqFiles() {
+  if (!native) return;
+  try {
+    iqFiles = (await invoke("list_iq_captures", { directory: iqDirectory() })) ?? [];
+  } catch {
+    iqFiles = [];
+  }
+  renderIqFiles();
+}
 function addRecordingsBrowser() {
   $("recordings-browser").hidden = false;
   $("recordings-browser").addEventListener("toggle", () => {
@@ -408,6 +694,8 @@ const preferenceFields = {
   rx_channel: "rx-channel",
   antenna: "antenna",
   path: "path",
+  stream_args: "stream-args",
+  gain_auto: "gain-auto",
 };
 const emptyRecording = () => ({
   state: "idle",
@@ -435,10 +723,6 @@ const routePicker = new RoutePicker(document, async (preset, selection) => {
   enabled = new Set(selection.channels.map((c) => c.id));
   saveSelection();
   // Reception targets do not change the listener's manual audio selection.
-  const names = selection.routes.slice(0, 2).map((r) => `${r.line}（${r.section}）`).join("、");
-  const more = selection.routes.length > 2 ? ` ほか${selection.routes.length - 2}区間` : "";
-  $("route-feedback").textContent =
-    `${names}${more}　${enabled.size} 波を受信対象にしました。「受信を開始」で受信します。`;
   setControls();
   filterRows();
   await persistPreferences();
@@ -514,6 +798,8 @@ function el(tag, text, className) {
   return n;
 }
 $("about-open").addEventListener("click", () => {
+  renderIqCapture();
+  void refreshIqFiles();
   const dialog = $("about-dialog");
   if (!dialog.open) dialog.showModal();
 });
@@ -530,190 +816,26 @@ document.addEventListener("click", (event) => {
   if (panel) panel.open = true;
   target.focus({ preventScroll: true });
 });
+// The RTL-TCP local network permission's last answer (see localNetworkProblem).
+let localNetwork = "ok";
+// The error line shows only what stopped and what to do.
 function fail(error) {
-  const diagnosis = usbDiagnosis(String(error?.message ?? error ?? ""));
-  const text = friendlyError(error) + (diagnosis ? `\n診断：${diagnosis}` : "");
+  const text =
+    friendlyError(error) + ($("input-kind").value === "rtl_tcp" ? localNetworkHint() : "");
   if ($("error").textContent !== text) $("error").textContent = text;
   $("error").hidden = false;
 }
-// Android, built-in driver: when the dongle is lost, say what the driver and
-// the phone saw, so a report tells a cut USB link (power, contact) from a
-// dongle that stopped answering, and whether a gain change preceded it. The
-// last one is kept for the version dialog.
-const usbDiagnosisKey = "jr-clrr.usb-diagnosis";
-let diagnosed = { raw: "", text: "" };
-function usbDiagnosis(raw) {
-  if (!platform.android || !raw.startsWith("USB: ")) return "";
-  if (diagnosed.raw === raw) return diagnosed.text;
-  const bracket = (pattern) => raw.match(pattern)?.[1];
-  let phone = "";
-  try {
-    phone = window.JrAndroid?.usbDiagnosis?.() ?? "";
-  } catch {
-    // The bridge only exists in the Android app.
-  }
-  const text = [
-    /5 秒間データが届きません/.test(raw)
-      ? "データが止まった"
-      : /通信が続けて失敗/.test(raw)
-        ? "USB の通信エラー"
-        : null,
-    bracket(/［(ゲイン変更の[^］]*)］/),
-    bracket(/［(再接続[^］]*)］/)?.slice(0, 120),
-    phone,
-  ]
-    .filter(Boolean)
-    .join(" · ");
-  diagnosed = { raw, text };
-  if (text) {
-    try {
-      localStorage.setItem(
-        usbDiagnosisKey,
-        `${new Date().toLocaleString("ja-JP", { hour12: false })}\n${text}`,
-      );
-    } catch {
-      // Storage may be unavailable; the error still shows the diagnosis.
-    }
-    showLastUsbDiagnosis();
-  }
-  return text;
+// Files written by path reach MediaStore (music and file apps) only when
+// indexed: ask Android to, once a recording is complete.
+function noteRecording(next) {
+  const finished =
+    next?.state === "completed" &&
+    next.directory &&
+    !next.discarded &&
+    recordingStatus?.state !== "completed";
+  recordingStatus = next;
+  if (finished && platform.android) window.JrAndroid?.scanRecordings?.(next.directory);
 }
-function showLastUsbDiagnosis() {
-  let last = null;
-  try {
-    last = localStorage.getItem(usbDiagnosisKey);
-  } catch {
-    // Nothing to show.
-  }
-  if (!last) return;
-  $("about-lost").textContent = last;
-  $("about-lost").hidden = $("about-lost-title").hidden = false;
-}
-// The connection log (driver and Android notes, oldest first) for a report,
-// with the previous run's (the phone may have killed it in the background).
-function bridgeText(method) {
-  try {
-    return window.JrAndroid?.[method]?.() ?? "";
-  } catch {
-    return "";
-  }
-}
-function mergedNotes(driver, android) {
-  const notes = driver.map(([ms, text]) => [ms, text]);
-  for (const line of android.split("\n")) {
-    const tab = line.indexOf("\t");
-    if (tab > 0) notes.push([Number(line.slice(0, tab)), line.slice(tab + 1)]);
-  }
-  return notes.sort((a, b) => a[0] - b[0]);
-}
-async function connectionLogText() {
-  const notes = mergedNotes(await invoke("connection_log"), bridgeText("usbLog"));
-  let previous = [];
-  try {
-    previous = mergedNotes(await invoke("previous_connection_log"), bridgeText("usbLogPrevious"));
-  } catch {
-    // Older backends keep no previous log.
-  }
-  const time = (ms) => new Date(ms).toLocaleTimeString("ja-JP", { hour12: false });
-  const day = (ms) => new Date(ms).toLocaleString("ja-JP", { hour12: false });
-  return [
-    `${$("about-product").textContent.trim()} ${document.querySelector(".about-metadata dd").textContent}`,
-    $("about-lost").hidden ? null : `前回の切断: ${$("about-lost").textContent.replace("\n", " ")}`,
-    ...notes.map(([ms, text]) => `${time(ms)} ${text}`),
-    ...(previous.length
-      ? ["", `--- 前回の起動（${day(previous[0][0])}〜）---`, ...previous.map(([ms, text]) => `${time(ms)} ${text}`)]
-      : []),
-  ]
-    .filter((line) => line !== null)
-    .join("\n");
-}
-// Android: background reception needs the battery optimisation off (and on
-// some phones, vivo among them, their own background settings). Shown when
-// reception starts while it is on, and after the phone killed a run.
-const batteryNoticeKey = "jr-clrr.battery-notice";
-function showBackgroundNotice({ killed = null, starting = false } = {}) {
-  if (!platform.android) return;
-  const restricted = window.JrAndroid?.batteryRestricted?.() === true;
-  let dismissed = false;
-  try {
-    dismissed = localStorage.getItem(batteryNoticeKey) === "dismissed";
-  } catch {
-    dismissed = false;
-  }
-  if (!killed && !(starting && restricted && !dismissed)) return;
-  if (killed) {
-    const at = new Date(killed).toLocaleString("ja-JP", { hour12: false, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
-    $("background-notice-killed").textContent = `前回は ${at} ごろ、受信中に Android がアプリを止めました。`;
-  }
-  $("background-notice-killed").hidden = !killed;
-  $("background-notice-battery").hidden = !restricted;
-  $("background-battery").hidden = !restricted;
-  const vendor = bridgeText("manufacturer").toLowerCase();
-  const vendorHelp = {
-    vivo: "vivo：設定 → 電池 → バックグラウンドの電力消費の管理 で、このアプリの「高いバックグラウンド電力消費」を許可し、アプリの設定で自動起動もオンにします（項目名は機種によって違います）。",
-    xiaomi: "Xiaomi：アプリの設定 → バッテリーセーバー を「制限なし」にし、自動起動をオンにします。",
-    oppo: "OPPO：アプリの設定 → バッテリー使用 で「バックグラウンドアクティビティを許可」をオンにします。",
-    samsung: "Galaxy：アプリの設定 → バッテリー を「制限なし」にします。",
-  };
-  const help = Object.entries(vendorHelp).find(([name]) => vendor.includes(name))?.[1] ?? "";
-  $("background-notice-vendor").textContent = help;
-  $("background-notice-vendor").hidden = !help;
-  $("background-notice").hidden = false;
-}
-$("background-battery").addEventListener("click", () => {
-  try {
-    window.JrAndroid?.requestBatteryExemption?.();
-  } catch {
-    // The bridge only exists in the Android app.
-  }
-});
-$("background-settings").addEventListener("click", () => {
-  try {
-    window.JrAndroid?.openAppSettings?.();
-  } catch {
-    // The bridge only exists in the Android app.
-  }
-});
-$("background-dismiss").addEventListener("click", () => {
-  $("background-notice").hidden = true;
-  try {
-    localStorage.setItem(batteryNoticeKey, "dismissed");
-  } catch {
-    // It is shown again next time.
-  }
-});
-// Back from the settings: hide what was fixed there.
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden" || $("background-notice").hidden || !platform.android) return;
-  if (window.JrAndroid?.batteryRestricted?.() === false) {
-    $("background-notice-battery").hidden = $("background-battery").hidden = true;
-    if ($("background-notice-killed").hidden) $("background-notice").hidden = true;
-  }
-});
-$("about-copy-log").addEventListener("click", async () => {
-  const button = $("about-copy-log");
-  const log = $("about-log");
-  try {
-    log.value = await connectionLogText();
-  } catch (e) {
-    log.value = `接続の記録を読めませんでした。${e?.message ?? e}`;
-  }
-  // Shown as well, in case the clipboard is not available.
-  log.hidden = false;
-  let copied = false;
-  try {
-    await navigator.clipboard.writeText(log.value);
-    copied = true;
-  } catch {
-    log.select();
-    try {
-      copied = document.execCommand("copy");
-    } catch {
-      copied = false;
-    }
-  }
-  button.textContent = copied ? "コピーしました" : "上の記録を選択してコピーしてください";
-});
 function clearError() {
   $("error").hidden = true;
   $("field-error").hidden = true;
@@ -734,9 +856,13 @@ function capturePreferences() {
   return {
     version: 1,
     preset_file: presetFile,
-    input: Object.fromEntries(
-      Object.entries(preferenceFields).map(([key, id]) => [key, $(id).value]),
-    ),
+    input: {
+      ...Object.fromEntries(
+        Object.entries(preferenceFields).map(([key, id]) => [key, $(id).value]),
+      ),
+      bias_tee: biasTee(),
+      wave_fast: $("wave-fast").checked,
+    },
     output: {
       enabled: recordingEnabled,
       directory: $("record-directory").value,
@@ -788,7 +914,12 @@ async function restorePreferences(initial = false) {
   recordingEnabled = saved?.output.enabled === true;
   if (saved) {
     for (const [key, id] of Object.entries(preferenceFields))
-      if (key !== "profile") $(id).value = saved.input[key];
+      if (key !== "profile") $(id).value = saved.input[key] ?? "";
+    $("bias-tee").checked = !platform.android && saved.input.bias_tee === true;
+    $("wave-fast").checked = saved.input.wave_fast === true;
+    // Earlier versions saved "clip" (then the default) or "optimize": both
+    // now get the method that checks what decodes.
+    if (!$("gain-auto").value) $("gain-auto").value = "decode";
     const args = $("args").value;
     if (args) {
       const option = el("option", "保存済みのデバイス");
@@ -824,9 +955,7 @@ async function restorePreferences(initial = false) {
     $("region").replaceChildren(option);
     buildRows();
     $("band-low").textContent = $("band-high").textContent = "—";
-    $("band-note").textContent = "プリセット未読込";
     $("all-label").textContent = "受信チャンネル未読込";
-    $("preset-note").textContent = "プリセットファイルを確認してください。";
     showPresetError(error);
   }
   renderPresetSource();
@@ -866,11 +995,35 @@ $("preferences-retry").addEventListener("click", async () => {
     }
   } else await flushPreferences();
 });
+// The Android app has no bias tee switch and never powers one.
+function biasTee() {
+  return !platform.android && $("bias-tee").checked;
+}
+// Settings that apply while receiving: sent at once (see set_tuning).
+const liveTuning = new Set(["gain", "ppm", "bias-tee", "gain-auto"]);
+// The settings form is locked while receiving or busy, except for the
+// live-tunable controls of a live input; some controls also depend on the
+// input kind or on the desktop app.
+function lockSettings() {
+  const kind = $("input-kind").value;
+  const wave = kind === "wave";
+  const live = running && !busy && !wave;
+  for (const control of $("settings").querySelectorAll("input, select, button")) {
+    const always =
+      ((control.id === "rate" || control.id === "gain") && wave) ||
+      ((control.id === "scan" || control.id === "browse" || control.id === "tcp-test") && !native);
+    control.disabled = always || ((running || busy) && !(live && liveTuning.has(control.id)));
+  }
+  // The automatic method only matters with the gain left automatic.
+  if ($("gain").value.trim() !== "") $("gain-auto").disabled = true;
+  renderPpmSuggestion();
+  renderGainStatus(lastSnapshot?.gain);
+}
 function setControls() {
   renderLive();
   $("route-open").disabled = busy || !presetCatalog.length;
   routePicker.setBlocked(running || busy);
-  $("settings").disabled = running || busy;
+  lockSettings();
   $("region").disabled = running || busy || !channels.length;
   $("preset-browse").disabled = !native || running || busy;
   $("preset-reload").disabled = !native || running || busy || !presetFile;
@@ -886,7 +1039,9 @@ function setControls() {
   $("preferences-retry").disabled = busy || (preferencesLoadFailed && running);
   $("total-enabled").textContent = enabled.size;
   renderMute();
-  $("audio-state").textContent = !$("listen").checked
+  $("audio-state").textContent = route?.focus === "transient" && $("listen").checked && !ownPlaybackRecent()
+      ? "通話中のため一時的に消音しています"
+      : !$("listen").checked
     ? "消音中"
     : nativeAudio
       ? "音声オン"
@@ -899,7 +1054,6 @@ function setControls() {
       check.checked = enabled.has(id);
     }
   }
-  renderSelectionMode();
   renderChannelStates();
   $("channel-count").textContent =
     `${presetCatalog.find((p) => p.id === activePresetId)?.label ?? "プリセット未読込"}　${enabled.size} 波を選択　${running ? "同時処理中" : "待機"}`;
@@ -1122,18 +1276,10 @@ function restoreSelection() {
   if (ids.has(saved.selected)) selected = saved.selected;
   if (typeof saved.automatic === "boolean") {
     $("auto-select").checked = saved.automatic;
-    renderSelectionMode();
   }
-}
-function renderSelectionMode() {
-  const automatic = $("auto-select").checked;
-  const hint = automatic ? "" : "手動で選んだ波に固定中";
-  if ($("selection-hint").textContent !== hint)
-    $("selection-hint").textContent = hint;
 }
 $("auto-select").addEventListener("change", () => {
   selectionRevision++;
-  renderSelectionMode();
   saveSelection();
   syncNativeMonitor();
 });
@@ -1159,6 +1305,7 @@ function renderRecording() {
   $("output-options").disabled = busy || active;
   $("record-browse").disabled = !native || busy || active;
   $("record-start").disabled = !native || busy || !receiving || active;
+  renderIqCapture();
   $("record-stop").disabled = !native || busy || (!active && !recordingEnabled);
   $("record-stop").textContent = active ? "保存を停止" : "保存を無効にする";
   // Top bar toggle: on = saving now, or from the next reception.
@@ -1184,22 +1331,17 @@ function renderRecording() {
   if ($("recording-state").textContent !== label)
     $("recording-state").textContent = label;
   $("recording-state").classList.toggle("active", active);
+  // What was saved; the badge tells the state.
   const summary =
-    s.state === "idle"
-      ? recordingEnabled
-        ? "受信を始めると保存します"
-        : ""
-      : s.discarded
-        ? "通話がなかったため保存しませんでした"
-        : s.state === "recording" && !saved
-          ? "通話を待っています"
-          : [
-              `WAV ${s.files} 件　${(s.pcm_samples / 8000).toFixed(1)} 秒`,
-              s.raw_frames ? `生フレーム ${s.raw_frames} 件` : "",
-              s.data_messages ? `データ電文 ${s.data_messages} 件` : "",
-            ]
-              .filter(Boolean)
-              .join("　");
+    s.state === "idle" || s.discarded || !saved
+      ? ""
+      : [
+          `WAV ${s.files} 件　${(s.pcm_samples / 8000).toFixed(1)} 秒`,
+          s.raw_frames ? `生フレーム ${s.raw_frames} 件` : "",
+          s.data_messages ? `データ電文 ${s.data_messages} 件` : "",
+        ]
+          .filter(Boolean)
+          .join("　");
   $("recording-summary").textContent = summary;
   if (s.discarded) $("recording-output").hidden = true;
   else if (s.directory) {
@@ -1207,13 +1349,14 @@ function renderRecording() {
       `${active ? "保存フォルダー" : "保存したフォルダー"}：${s.directory}`;
     $("recording-output").hidden = false;
   }
-  // A problem with one call's WAV does not stop the saving; it shows the
-  // same way, without opening the settings.
-  const error = recordingActionError || s.error || s.warning;
+  // Only what stopped the saving or refused a request: a problem with one
+  // call's WAV or frames lost to slow storage do not stop it, and are not
+  // shown.
+  const error = recordingActionError || s.error;
   const message = error ? friendlyError(error) : "";
   if ($("recording-error").textContent !== message) {
     $("recording-error").textContent = message;
-    if (error && error !== s.warning) $("recording-settings").open = true;
+    if (error) $("recording-settings").open = true;
   }
   $("recording-error").hidden = !error;
 }
@@ -1226,6 +1369,7 @@ $("record-directory").addEventListener("input", () => {
   clearRecordingError();
   renderRecording();
 });
+$("record-directory").addEventListener("change", () => void refreshIqFiles());
 $("record-browse").addEventListener("click", async () => {
   try {
     const path = await invoke("plugin:dialog|open", {
@@ -1239,6 +1383,8 @@ $("record-browse").addEventListener("click", async () => {
       $("record-directory").value = path;
       clearRecordingError();
       void persistPreferences();
+      void refreshIqFiles();
+      applyIqOnCalls();
     }
   } catch (e) {
     recordingActionError = String(e.message ?? e);
@@ -1298,7 +1444,7 @@ async function stopSaving(fromCard = false) {
     if (active) recordingStatus = { ...recordingStatus, state: "stopping" };
     setControls();
     await flushPreferences();
-    if (active) recordingStatus = await invoke("stop_recording");
+    if (active) noteRecording(await invoke("stop_recording"));
   } catch (e) {
     recordingActionError = String(e.message ?? e);
   } finally {
@@ -1349,8 +1495,20 @@ async function prepareAudio() {
 }
 function play(frames) {
   if (nativeAudio) return;
+  if (!audioRouteOpen()) return;
   if (!context || context.state !== "running" || !$("listen").checked) return;
   audioPlayer.enqueue(frames, selected);
+  renderAudioLoss();
+}
+// Where the live audio was lost after decoding (the reception counters show
+// what was lost before it).
+function renderAudioLoss() {
+  const s = audioPlayer?.stats;
+  const parts = [];
+  if (s?.missing) parts.push(`届かなかった音声 ${s.missing} フレーム（${(s.missing * 0.04).toFixed(1)} 秒）`);
+  if (s?.skipped) parts.push(`再生待ちが多すぎて省いた ${s.skipped} フレーム`);
+  if (s?.rebuffered) parts.push(`再生が追いつき待ち直した ${s.rebuffered} 回`);
+  $("audio-loss").textContent = `再生の途切れ：${parts.length ? parts.join("・") : "なし"}`;
 }
 function receiveCheck(c) {
   const check = el("input");
@@ -1362,7 +1520,6 @@ function receiveCheck(c) {
   );
   check.addEventListener("change", () => {
     check.checked ? enabled.add(c.id) : enabled.delete(c.id);
-    $("route-feedback").textContent = "";
     saveSelection();
     setControls();
   });
@@ -1514,7 +1671,6 @@ function select(id, manual = false) {
   if (manual) {
     selectionRevision++;
     $("auto-select").checked = false;
-    renderSelectionMode();
   }
   if (selected !== id) resetAudio();
   selected = id;
@@ -1756,7 +1912,6 @@ async function loadPresets(applyTuning = false) {
     resetAudio();
     channels = next;
     activePresetId = id;
-    $("route-feedback").textContent = "";
     clearError();
     for (const metric of [
       "total-locked",
@@ -1777,9 +1932,7 @@ async function loadPresets(applyTuning = false) {
     $("band-high").textContent = (
       Math.max(...channels.map((c) => c.frequency_hz)) / 1e6
     ).toFixed(5);
-    $("band-note").textContent = `割当 ${channels.length} 波`;
     $("all-label").textContent = `全 ${channels.length} 波を受信`;
-    $("preset-note").textContent = preset.note;
     $("capture-info").textContent = `中心 ${$("center").value} MHz`;
     $("progress").textContent = "";
     $("state").textContent = "停止中";
@@ -1877,7 +2030,6 @@ $("device").addEventListener("change", () => {
 $("scan").addEventListener("click", scan);
 $("region").addEventListener("change", () => loadPresets(true).catch(fail));
 $("all").addEventListener("change", () => {
-  $("route-feedback").textContent = "";
   enabled = new Set($("all").checked ? channels.map((c) => c.id) : []);
   for (const [id, r] of rows) r.check.checked = enabled.has(id);
   saveSelection();
@@ -1890,11 +2042,12 @@ function updateSource() {
   $("driver-group").hidden = !(tcp && platform.android);
   $("device-group").hidden = wave || tcp || usb;
   $("tcp-group").hidden = !tcp;
-  $("ppm-group").hidden = !(tcp || usb);
+  $("ppm-group").hidden = wave;
+  $("bias-group").hidden = wave || platform.android;
+  $("gain-auto-group").hidden = !(tcp || usb);
   $("soapy-options").hidden = wave || tcp || usb;
   $("file-group").hidden = !wave;
-  $("rate").disabled = wave;
-  $("gain").disabled = wave;
+  lockSettings();
   $("rate").title = wave ? "WAV ヘッダーから取得します" : "";
   $("gain").placeholder = tcp || usb ? "自動" : "機器の既定値";
   const host = $("host").value.trim();
@@ -1972,6 +2125,9 @@ $("driver-start").addEventListener("click", async () => {
 function applyAndroidLayout() {
   document.documentElement.classList.add("android");
   $("input-kind").querySelector('option[value="sdr"]')?.remove();
+  // No IQ WAV input either: without a file picker it only replayed IQ
+  // captures, which Android no longer makes.
+  $("input-kind").querySelector('option[value="wave"]')?.remove();
   // Built-in driver: the app drives the dongle itself (no driver app).
   const usb = el("option", "USB 直結（内蔵ドライバー）");
   usb.value = "usb";
@@ -2007,10 +2163,6 @@ function applySimpleLayout(name) {
   document.querySelector(".topbar .eyebrow").textContent =
     "JR 在来線デジタル列車無線受信";
   $("about-product").textContent = name;
-  if (platform.android) {
-    $("about-copy-log").hidden = false;
-    showLastUsbDiagnosis();
-  }
   if (platform.build) {
     const version = document.querySelector(".about-metadata dd");
     version.textContent = `${version.textContent}　ビルド ${platform.build.slice(0, 7)}`;
@@ -2054,16 +2206,20 @@ function adoptMacDefaults() {
     void persistPreferences();
   }
 }
-// Android, built-in driver: a dongle the phone no longer sees (it cut the
-// USB power, or the plug lost contact) only returns once it is replugged.
-// The session keeps waiting; say so once it has been gone for 5 seconds.
-// A start waits 30 s for the dongle to be plugged in; that is said at once.
-const usbWaitNotice = "ドングルが USB から外れています。挿し直すと自動で受信を再開します。";
-const usbStartNotice = "ドングルが見つかりません。30 秒以内に挿すと受信を始めます。";
-const usbWait = { since: 0, checked: 0, absent: false, shown: "" };
+// What the phone saw when the built-in driver asked for the dongle. A dongle
+// that is not there yet (or bounced off USB just then) is waited for: the
+// session takes it once it is plugged in.
+// Android, built-in driver: while the session waits for the dongle (at the
+// start, or after it left USB), say so at once; the session takes it as soon
+// as it is plugged in, and the message goes then.
+const usbMissing = {
+  starting: "ドングルが見つかりません。挿すと受信を始めます。",
+  lost: "ドングルが外れました。挿し直すと受信を再開します。",
+};
+const usbWait = { checked: 0, absent: false, shown: "" };
 function renderUsbWait(s) {
-  const usb = platform.android && $("input-kind").value === "usb";
-  const starting = usb && s.running && s.state === "starting";
+  const usb = platform.android && $("input-kind").value === "usb" && s.running;
+  const starting = usb && s.state === "starting";
   const waiting = usb && (s.reconnecting || starting);
   if (waiting && Date.now() - usbWait.checked >= 1000) {
     usbWait.checked = Date.now();
@@ -2074,26 +2230,34 @@ function renderUsbWait(s) {
     }
   }
   if (!waiting || !usbWait.absent) {
-    usbWait.since = 0;
     usbWait.absent = false;
-    if (usbWait.shown) {
-      // Not an error that replaced the notice meanwhile.
-      if ($("error").textContent === usbWait.shown) clearError();
-      usbWait.shown = "";
-    }
+    usbWait.checked = 0;
+    // Not an error that replaced the message meanwhile.
+    if (usbWait.shown && $("error").textContent === usbWait.shown) $("error").hidden = true;
+    usbWait.shown = "";
     return;
   }
-  usbWait.since ||= Date.now();
-  const notice = starting ? usbStartNotice : usbWaitNotice;
-  const due = Date.now() - usbWait.since >= (starting ? 0 : 5000);
-  if (due && usbWait.shown !== notice && (!usbWait.shown || $("error").textContent === usbWait.shown)) {
-    usbWait.shown = notice;
-    fail(notice);
+  const message = starting ? usbMissing.starting : usbMissing.lost;
+  if (usbWait.shown !== message && (!usbWait.shown || $("error").textContent === usbWait.shown || $("error").hidden)) {
+    usbWait.shown = message;
+    fail(message);
   }
 }
-// What the phone saw when the built-in driver asked for the dongle. A dongle
-// that is not there yet (or bounced off USB just then) is waited for: the
-// session takes it once it is plugged in.
+// RTL-TCP on Android 17+: the local network needs a permission ("Nearby
+// devices"). Asked for the first time, start again once it is answered; a
+// server on the Internet works without it, so a denial does not stop a start,
+// but a failed connection then says how to allow it.
+function localNetworkProblem() {
+  localNetwork = window.JrAndroid?.requestLocalNetwork?.() ?? "ok";
+  if (localNetwork === "asking")
+    return "LAN 上の RTL-TCP サーバーに接続するには「付近のデバイス」の許可が必要です。許可してから、もう一度押してください。";
+  return null;
+}
+function localNetworkHint() {
+  return localNetwork === "denied"
+    ? "（LAN 上のサーバーなら、設定 → アプリ → 権限で「付近のデバイス」を許可してください）"
+    : "";
+}
 function usbProblem(answer) {
   if (answer === "busy")
     return "ドングルを開けません。Rtl-sdr driver を閉じるか、挿し直してください。";
@@ -2142,11 +2306,12 @@ function adoptAndroidDefaults() {
   } catch {
     switched = false;
   }
-  if (!switched && $("input-kind").value !== "wave") {
+  if (!switched) {
     $("input-kind").value = "usb";
     changed = true;
   }
-  if (!["usb", "rtl_tcp", "wave"].includes($("input-kind").value)) {
+  // Also an input Android no longer offers (an IQ WAV file).
+  if (!["usb", "rtl_tcp"].includes($("input-kind").value)) {
     $("input-kind").value = "usb";
     changed = true;
   }
@@ -2192,9 +2357,13 @@ async function startReception() {
         "args",
         "antenna",
         "rx-channel",
+        "stream-args",
+        "gain-auto",
       ].map((id) => [id, $(id).value]),
     );
     values.kind = $("input-kind").value;
+    values.bias_tee = biasTee();
+    values.wave_fast = $("wave-fast").checked;
     const activeChannels = channels.filter((c) => enabled.has(c.id));
     const input = makeInput(values, activeChannels);
     busy = true;
@@ -2205,6 +2374,14 @@ async function startReception() {
       fail("音声を再生できません。音声オンにすると再試行します。");
     });
     await flushPreferences();
+    // The folder for calls' IQ, as it is now.
+    applyIqOnCalls();
+    audioPlayer?.clearStats();
+    renderAudioLoss();
+    if (input.kind === "rtl_tcp" && platform.android) {
+      const problem = localNetworkProblem();
+      if (problem) throw new Error(problem);
+    }
     if (input.kind === "usb" && platform.android) {
       // Built-in driver: Android hands the dongle over (asking first if needed).
       const problem = usbProblem(window.JrAndroid?.requestUsb?.());
@@ -2219,7 +2396,6 @@ async function startReception() {
     running = true;
     syncBackgroundService();
     syncNativeMonitor();
-    if (input.kind !== "wave") showBackgroundNotice({ starting: true });
     sessionReplay = input.kind === "wave";
     recordingStatus = emptyRecording();
     recordingResumePending = recordingEnabled;
@@ -2233,6 +2409,15 @@ async function startReception() {
     $("state").textContent = "接続中";
     $("source-panel").open = false;
   } catch (e) {
+    // Android may already have opened the dongle for a session that did not
+    // start: let go of it (the phone counts it as in use until then).
+    if (platform.android && !running) {
+      try {
+        window.JrAndroid?.releaseUsb?.();
+      } catch {
+        // The bridge only exists in the Android app.
+      }
+    }
     fail(e);
     if (e.field) {
       invalidField = $(e.field);
@@ -2263,7 +2448,7 @@ async function stopReception() {
       recordingStatus = { ...recordingStatus, state: "stopping" };
       renderRecording();
     }
-    recordingStatus = await invoke("stop");
+    noteRecording(await invoke("stop"));
     running = false;
     syncBackgroundService();
     syncNativeMonitor();
@@ -2318,7 +2503,7 @@ function updatePause() {
   $("pause-messages").setAttribute("aria-pressed", String(messagesPaused));
   $("message-scope").textContent = messagesPaused
     ? "表示を一時停止中　受信と復号は継続"
-    : "選択波の最新 128 件まで";
+    : "";
 }
 $("pause-messages").addEventListener("click", () => {
   messagesPaused = !messagesPaused;
@@ -2342,11 +2527,99 @@ function frequencyCorrection(s) {
 }
 // Samples per second actually arriving; far from the setting means the
 // dongle is not running at the requested rate (or input is being lost).
+// Slightly fewer samples than requested, for a while, are lost upstream
+// (RTL-TCP reports no server-side loss): shown as an estimate.
 function measuredRate(s) {
   if (!s.input_rate || $("input-kind").value === "wave") return "";
-  const off = Math.abs(s.input_rate / s.sample_rate - 1) > 0.05;
-  return `　実測 ${Math.round(s.input_rate).toLocaleString()} S/s${off ? "（設定と違います）" : ""}`;
+  const ratio = s.input_rate / s.sample_rate;
+  const off = Math.abs(ratio - 1) > 0.05;
+  const lost = !off && ratio < 0.99 ? `（推定欠落 ${((1 - ratio) * 100).toFixed(1)} %）` : "";
+  return `　実測 ${Math.round(s.input_rate).toLocaleString()} S/s${off ? "（設定と違います）" : lost}`;
 }
+// After a session, the automatic frequency correction it settled on can be
+// kept as the tuner's ppm correction for the next start.
+// Automatic gain by the noise floor (自動ゲインの方式): what it is doing.
+function renderGainStatus(g) {
+  const shown = running && !$("gain-auto-group").hidden && $("gain").value.trim() === "" && g;
+  const text = !shown
+    ? ""
+    : g.phase === "sweeping"
+      ? `${g.note ?? "最適なゲインを探しています"}…（30 秒ほど受信が乱れることがあります）`
+      : g.note ?? (g.gain_db != null ? `ゲイン ${g.gain_db.toFixed(1)} dB` : "");
+  if ($("gain-status").textContent !== text) $("gain-status").textContent = text;
+}
+$("gain").addEventListener("input", lockSettings);
+function renderPpmSuggestion() {
+  const button = $("apply-ppm");
+  const suggested = Math.round(lastSnapshot?.frequency_correction_ppm ?? 0);
+  const usable =
+    !running && !busy && suggested !== 0 && $("input-kind").value !== "wave";
+  button.hidden = !usable;
+  if (usable)
+    button.textContent = `自動補正を周波数補正に反映（${suggested > 0 ? "+" : "−"}${Math.abs(suggested)} ppm）`;
+}
+$("apply-ppm").addEventListener("click", () => {
+  const suggested = Math.round(lastSnapshot?.frequency_correction_ppm ?? 0);
+  const ppm = Number($("ppm").value) || 0;
+  $("ppm").value = String(ppm + suggested);
+  lastSnapshot = { ...lastSnapshot, frequency_correction_ppm: 0 };
+  renderPpmSuggestion();
+  void persistPreferences();
+});
+// Gain, ppm and bias tee while receiving: applied without restarting. A
+// "change" event fires once a value is committed, not on every keystroke.
+async function sendTuning() {
+  if (!running || busy) return;
+  try {
+    const control = makeTuning(
+      {
+        gain: $("gain").value,
+        ppm: $("ppm").value,
+        bias_tee: biasTee(),
+        gain_auto: $("gain-auto").value,
+      },
+      $("input-kind").value,
+    );
+    await invoke("set_tuning", { control });
+    for (const id of ["gain", "ppm"]) $(id).removeAttribute("aria-invalid");
+  } catch (e) {
+    if (e.field) $(e.field).setAttribute("aria-invalid", "true");
+    fail(e);
+  }
+}
+for (const id of liveTuning)
+  $(id).addEventListener("change", () => {
+    void sendTuning();
+  });
+$("tcp-test").addEventListener("click", async () => {
+  const result = $("tcp-test-result");
+  result.textContent = "接続しています…";
+  $("tcp-test").disabled = true;
+  try {
+    const input = makeInput(
+      {
+        kind: "rtl_tcp",
+        host: $("host").value,
+        port: $("port").value,
+        rate: "240000",
+        center: "352.603125",
+        gain: "",
+        ppm: "0",
+      },
+      [{ frequency_hz: 352603125 }],
+    );
+    if (platform.android) {
+      const problem = localNetworkProblem();
+      if (problem) throw new Error(problem);
+    }
+    const probe = await invoke("test_rtl_tcp", { radio: input.radio });
+    result.textContent = `接続できました：${probe.address}・${probe.tuner}（ゲイン ${probe.gain_count} 段）`;
+  } catch (e) {
+    result.textContent = `接続できません：${e.message ?? e}${localNetworkHint()}`;
+  } finally {
+    lockSettings();
+  }
+});
 // Main page: calls in progress (with background recording and playback state)
 // and the latest recordings, playable in place.
 let liveKey = "";
@@ -2392,10 +2665,12 @@ function renderLive() {
 // The checkbox once shared its id with the "広帯域入力" figure, so the page
 // read the figure's (absent) checked state and never leveled.
 const levelKey = "jr-clrr.level";
+// On unless turned off: quiet speakers are otherwise hard to follow.
+$("auto-level").checked = true;
 try {
-  $("auto-level").checked = localStorage.getItem(levelKey) === "on";
+  $("auto-level").checked = localStorage.getItem(levelKey) !== "off";
 } catch {
-  // Not persisted; off by default.
+  // Not persisted; on by default.
 }
 function applyLeveling() {
   if (audioPlayer)
@@ -2418,8 +2693,26 @@ $("volume").addEventListener("input", () => {
 });
 async function poll() {
   const started = performance.now();
+  // Hidden (screen off, app in the background): Android plays the monitor
+  // natively and needs nothing from the page; the desktop still feeds its
+  // audio but skips every render until the page is visible again.
+  const hidden = document.visibilityState === "hidden";
+  if (hidden && (nativeAudio || pushedAudio)) {
+    setTimeout(poll, 1000);
+    return;
+  }
   try {
-    if (native && !busy && sessionVisible) {
+    if (native && !busy && sessionVisible && hidden) {
+      const result = await invoke("snapshot", {
+        selected,
+        automatic: $("auto-select").checked,
+      });
+      if (result) {
+        running = result.status.running;
+        if (result.status.state === "receiving" || result.status.state === "completed")
+          play(result.audio);
+      }
+    } else if (native && !busy && sessionVisible) {
       const generation = uiGeneration;
       const requestedChannel = selected;
       const revision = selectionRevision;
@@ -2427,14 +2720,17 @@ async function poll() {
       const result = await invoke("snapshot", {
         selected: requestedChannel,
         automatic,
-        ...(nativeAudio ? { audio: false } : {}),
+        ...(nativeAudio || pushedAudio ? { audio: false } : {}),
       });
       if (result && generation === uiGeneration) {
         const s = result.status;
         lastSnapshot = s;
-        if (s.recording) recordingStatus = s.recording;
+        if (s.recording) noteRecording(s.recording);
+        noteIqCapture(s.iq_capture);
+        renderGainStatus(s.gain);
         running = s.running;
         syncBackgroundService();
+        syncAudioPush();
         const selectionCurrent = revision === selectionRevision;
         if (
           selectionCurrent &&
@@ -2453,7 +2749,6 @@ async function poll() {
           else resetAudio();
           syncNativeMonitor();
         }
-        renderUsbWait(s);
         const stateLabel = s.reconnecting
           ? "再接続中"
           : ({
@@ -2468,6 +2763,7 @@ async function poll() {
           $("state").textContent = stateLabel;
         $("state").classList.toggle("active", s.running);
         if (s.error) fail(s.error);
+        else renderUsbWait(s);
         $("capture-info").textContent = s.sample_rate
           ? `${$("input-kind").value === "rtl_tcp" ? "要求中心" : "実効中心"} ${(s.center_hz / 1e6).toFixed(6)} MHz　${s.sample_rate.toLocaleString()} S/s　${$("input-kind").value === "rtl_tcp" ? "サーバー側欠落：通知なし" : "ソース欠落 " + s.source_overflows}${s.reconnects ? `　自動再接続 ${s.reconnects} 回` : ""}${measuredRate(s)}${s.source_info ? `　${s.source_info}` : ""}${frequencyCorrection(s)}${inputLevel(s)}`
           : s.running
@@ -2504,7 +2800,8 @@ async function poll() {
       }
     }
   } catch (e) {
-    fail(e);
+    // The next poll tries again; errors are shown only once reception stops.
+    console.warn(e);
   } finally {
     // IPC and rendering time are part of the polling period, not an extra
     // delay added after it. Leave breathing room when a poll itself is slow.
@@ -2520,6 +2817,8 @@ for (const id of [
   "output-audio",
   "output-raw",
   "output-data",
+  "bias-tee",
+  "wave-fast",
 ]) {
   for (const event of ["input", "change"])
     $(id).addEventListener(event, () => {
@@ -2546,8 +2845,6 @@ try {
     if (platform.android) {
       addTestSound();
       addRecordingsBrowser();
-      const kill = bridgeText("lastKill");
-      if (kill) showBackgroundNotice({ killed: Number(kill.split("\t")[1]) });
     }
   }
   bundledCatalog = native
@@ -2559,6 +2856,8 @@ try {
         }),
       );
   await restorePreferences(true);
+  $("iq-capture-group").hidden = !native;
+  void refreshIqFiles();
   if (platform.android) adoptAndroidDefaults();
   else if (platform.simple) adoptMacDefaults();
   busy = false;
@@ -2579,6 +2878,7 @@ try {
         await flushPreferences();
       });
     }
+    await startAudioPush();
     poll();
   } else {
     $("runtime-note").textContent =

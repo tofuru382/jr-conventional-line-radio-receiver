@@ -614,6 +614,18 @@
           "data_hz": 352656250
         },
         {
+          "id": "east-metro-rinkai",
+          "line": "りんかい線",
+          "section": "新木場～大崎",
+          "designation": "D5",
+          "voice_hz": [
+            352537500,
+            352587500
+          ],
+          "data_hz": 352656250,
+          "note": "東京臨海高速鉄道"
+        },
+        {
           "id": "east-metro-44",
           "line": "京浜東北・根岸線",
           "section": "大宮～大船",
