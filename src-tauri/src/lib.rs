@@ -232,6 +232,11 @@ async fn subscribe_monitor_audio(
     });
     Ok(())
 }
+/// AI noise reduction of the monitor audio (see `receiver_core::denoise`).
+#[tauri::command]
+fn set_noise_reduction(enabled: bool) {
+    receiver_core::denoise::set_enabled(enabled);
+}
 /// What the pushed monitor audio carries; `enabled` false stops draining.
 #[tauri::command]
 async fn set_monitor_push(
@@ -580,6 +585,7 @@ pub fn run() {
             set_tuning,
             test_rtl_tcp,
             subscribe_monitor_audio,
+            set_noise_reduction,
             set_iq_on_calls,
             set_monitor_push
         ])

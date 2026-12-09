@@ -1,6 +1,6 @@
 import { makeInput, makeTuning } from "./config.mjs";
 import { buildCatalog } from "./presets.mjs";
-import { AudioPlayer, Leveler, TimedRingSink } from "./audio.mjs";
+import { AudioPlayer, BandwidthExtender, Leveler, TimedRingSink } from "./audio.mjs";
 import { OperationMonitorView } from "./operation-monitor.mjs";
 import { RoutePicker } from "./route-picker.mjs";
 import { friendlyError } from "./errors.mjs";
@@ -2755,9 +2755,29 @@ try {
   // Not persisted; on by default.
 }
 function applyLeveling() {
-  if (audioPlayer)
+  if (audioPlayer) {
     audioPlayer.leveler = $("auto-level").checked ? (audioPlayer.leveler ?? new Leveler()) : null;
+    audioPlayer.extender = $("auto-extend").checked
+      ? (audioPlayer.extender ?? new BandwidthExtender(audioPlayer.context.sampleRate))
+      : null;
+  }
 }
+// Training-free bandwidth extension of the live audio (Web Audio playback
+// only; see BandwidthExtender). Off unless turned on (remembered).
+const extendKey = "jr-clrr.extend";
+try {
+  $("auto-extend").checked = localStorage.getItem(extendKey) === "on";
+} catch {
+  $("auto-extend").checked = false;
+}
+$("auto-extend").addEventListener("change", () => {
+  try {
+    localStorage.setItem(extendKey, $("auto-extend").checked ? "on" : "off");
+  } catch {
+    // The choice still applies now.
+  }
+  applyLeveling();
+});
 $("auto-level").addEventListener("change", () => {
   try {
     localStorage.setItem(levelKey, $("auto-level").checked ? "on" : "off");
@@ -2767,6 +2787,33 @@ $("auto-level").addEventListener("change", () => {
   applyLeveling();
   syncNativeMonitor();
   setControls();
+});
+// AI noise reduction of the live audio, second try (done by the receiver,
+// see receiver_core::denoise; recordings keep the original). It only works
+// on the gaps between words and leaves speech, chimes and the leveling as
+// they are. Off unless turned on (remembered) while it is tried on air.
+const denoiseKey = "jr-clrr.denoise";
+try {
+  $("auto-denoise").checked = localStorage.getItem(denoiseKey) === "on";
+} catch {
+  $("auto-denoise").checked = false;
+}
+// Only the app's receiver can do it.
+$("auto-denoise").closest("label").hidden = !native;
+function applyNoiseReduction() {
+  if (!native) return;
+  invoke("set_noise_reduction", { enabled: $("auto-denoise").checked }).catch(() => {
+    // An older receiver without it: the audio stays as decoded.
+  });
+}
+applyNoiseReduction();
+$("auto-denoise").addEventListener("change", () => {
+  try {
+    localStorage.setItem(denoiseKey, $("auto-denoise").checked ? "on" : "off");
+  } catch {
+    // The choice still applies now.
+  }
+  applyNoiseReduction();
 });
 $("volume").addEventListener("input", () => {
   $("volume-value").value = `${$("volume").value}%`;

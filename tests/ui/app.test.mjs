@@ -431,6 +431,16 @@ test("Android plays live audio through Web Audio and holds the background servic
   await app.click("start");
   assert.deepEqual(service, [true, false]);
 });
+test("AI noise reduction is off until turned on, and the choice is kept", async (t) => {
+  const app = await setup(t, { platformInfo: { android: true, soapy: false } });
+  const sent = () => app.calls.filter((c) => c.command === "set_noise_reduction").map((c) => c.args.enabled);
+  assert.equal(app.$("auto-denoise").checked, false);
+  assert.deepEqual(sent(), [false]);
+  app.$("auto-denoise").checked = true;
+  app.$("auto-denoise").dispatchEvent(new app.w.Event("change"));
+  assert.deepEqual(sent(), [false, true]);
+  assert.equal(app.w.localStorage.getItem("jr-clrr.denoise"), "on");
+});
 test("Android can play live audio with the app's own player, kept per device", async (t) => {
   const app = await setup(t, {
     platformInfo: { android: true, soapy: false },

@@ -201,6 +201,84 @@ class PcmResampler {
   }
 }
 
+// Second-order section (RBJ cookbook), direct form I.
+class Biquad {
+  constructor(kind, frequency, rate, q = Math.SQRT1_2) {
+    const w = (2 * Math.PI * frequency) / rate;
+    const alpha = Math.sin(w) / (2 * q);
+    const cos = Math.cos(w);
+    const b =
+      kind === "high"
+        ? [(1 + cos) / 2, -(1 + cos), (1 + cos) / 2]
+        : [(1 - cos) / 2, 1 - cos, (1 - cos) / 2];
+    const a0 = 1 + alpha;
+    this.b = b.map((v) => v / a0);
+    this.a = [(-2 * cos) / a0, (1 - alpha) / a0];
+    this.reset();
+  }
+  reset() {
+    this.x1 = this.x2 = this.y1 = this.y2 = 0;
+  }
+  step(x) {
+    const y =
+      this.b[0] * x + this.b[1] * this.x1 + this.b[2] * this.x2 - this.a[0] * this.y1 - this.a[1] * this.y2;
+    this.x2 = this.x1;
+    this.x1 = x;
+    this.y2 = this.y1;
+    this.y1 = y;
+    return y;
+  }
+}
+
+// Training-free bandwidth extension for live playback (opt-in): the radio's
+// speech stops at about 3.8 kHz. A full-wave rectifier makes harmonics of
+// what is there (of the voice's pitch in vowels, noise in fricatives); the
+// 4.2–7 kHz part of them is added back about 20 dB below the top of the
+// received band (2.5–3.8 kHz), following its level every 10 ms. It adds air
+// rather than words: what it adds was not sent, so it stays faint.
+// Works on the output-rate samples after resampling; needs 16 kHz or more.
+export class BandwidthExtender {
+  constructor(rate) {
+    this.rate = rate;
+    this.block = Math.round(rate / 100);
+    this.ratio = 0.2;
+    this.high = [new Biquad("high", 4200, rate), new Biquad("high", 4200, rate)];
+    this.top = new Biquad("low", Math.min(7000, rate * 0.45), rate);
+    this.edge = [new Biquad("high", 2500, rate), new Biquad("low", 3800, rate)];
+    this.reset();
+  }
+  reset() {
+    for (const f of [...this.high, this.top, ...this.edge]) f.reset();
+    this.gain = 0;
+    this.edgePower = 0;
+    this.madePower = 0;
+    this.count = 0;
+  }
+  /** Adds the extension to `samples` (output rate) in place. */
+  process(samples) {
+    if (this.rate < 16000) return samples;
+    for (let i = 0; i < samples.length; i++) {
+      const x = samples[i];
+      let made = Math.abs(x);
+      for (const f of this.high) made = f.step(made);
+      made = this.top.step(made);
+      const edge = this.edge[1].step(this.edge[0].step(x));
+      this.edgePower += edge * edge;
+      this.madePower += made * made;
+      if (++this.count === this.block) {
+        // The level the next 10 ms move towards (about 30 ms to settle).
+        const target =
+          this.madePower > 1e-12 ? this.ratio * Math.sqrt(this.edgePower / this.madePower) : 0;
+        this.next = Math.min(target, 4);
+        this.edgePower = this.madePower = this.count = 0;
+      }
+      this.gain += ((this.next ?? 0) - this.gain) * 0.0007;
+      samples[i] = x + this.gain * made;
+    }
+    return samples;
+  }
+}
+
 // Where AudioPlayer's frames go once placed on the audio clock: one
 // AudioBufferSourceNode per frame (any Web Audio engine), or TimedRingSink.
 class NodeSink {
@@ -287,6 +365,8 @@ export class AudioPlayer {
     this.destination = destination;
     this.sink = sink;
     this.resampler = new PcmResampler(context.sampleRate);
+    /** Set to a BandwidthExtender to add the band above 4 kHz. */
+    this.extender = null;
     /** Set to a Leveler to even out the loudness of live audio. */
     this.leveler = null;
     this.clearStats();
@@ -321,6 +401,7 @@ export class AudioPlayer {
     this.end = undefined;
     this.rate = 1;
     this.resampler.reset();
+    this.extender?.reset();
     // Another channel, call or start: not the speaker the leveler measured.
     this.leveler?.pause();
   }
@@ -371,8 +452,12 @@ export class AudioPlayer {
         at = Math.max(this.end ?? 0, now + BUFFER_SECONDS);
         this.rate = 1;
         this.resampler.reset();
+        this.extender?.reset();
       }
-      if (gap > 0) this.resampler.reset();
+      if (gap > 0) {
+        this.resampler.reset();
+        this.extender?.reset();
+      }
       const sampleRate = this.context.sampleRate;
       const startSample = Math.round(at * sampleRate);
       const length = this.resampler.length(frame.pcm.length, this.rate);
@@ -388,6 +473,7 @@ export class AudioPlayer {
       // Level first (8 kHz PCM), then resample continuously to the output.
       const pcm = this.leveler ? this.leveler.process(frame.pcm) : frame.pcm;
       this.resampler.write(pcm, this.rate, chunk.data);
+      this.extender?.process(chunk.data);
       this.sink.commit(startSample, chunk);
       this.index = frame.index;
       this.end = end;

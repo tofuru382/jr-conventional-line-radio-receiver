@@ -18,8 +18,62 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const HELP: &str = concat!(
     "JR Conventional-line Radio Receiver (JR 在来線デジタル列車無線受信アプリ) v",
     env!("CARGO_PKG_VERSION"),
-    "\n\n  jr-receiver devices\n  jr-receiver presets [PRESET|--list]\n  jr-receiver monitor-tcp IP:PORT SECONDS [RATE] [CENTER_HZ] [PRESET] [GAIN_DB]\n  jr-receiver inspect-wave INPUT.wav\n  jr-receiver decode-frames STREAM_DIR NEW_OUTPUT_DIR [common|slotted]\n  jr-receiver decode-wave INPUT.wav CENTER_HZ NEW_OUTPUT_DIR [PRESET] [SECONDS]\n\nSTREAM_DIR contains frames.bin (48 bytes/frame) and indices.txt (uint32 slot indices).\nWAV input: stereo float32 or PCM16, I left / Q right. All channels in the selected preset decode together. Default preset: east (22 channels).\nOutput directories must not exist. INCOMPLETE remains after failure.\n"
+    "\n\n  jr-receiver devices\n  jr-receiver presets [PRESET|--list]\n  jr-receiver monitor-tcp IP:PORT SECONDS [RATE] [CENTER_HZ] [PRESET] [GAIN_DB]\n  jr-receiver inspect-wave INPUT.wav\n  jr-receiver decode-frames STREAM_DIR NEW_OUTPUT_DIR [common|slotted]\n  jr-receiver decode-wave INPUT.wav CENTER_HZ NEW_OUTPUT_DIR [PRESET] [SECONDS]\n  jr-receiver denoise-wave RECORDED.wav NEW_OUTPUT.wav\n\nSTREAM_DIR contains frames.bin (48 bytes/frame) and indices.txt (uint32 slot indices).\nWAV input: stereo float32 or PCM16, I left / Q right. All channels in the selected preset decode together. Default preset: east (22 channels).\nOutput directories must not exist. INCOMPLETE remains after failure.\ndenoise-wave applies the monitor's AI noise reduction to a recorded call (8 kHz mono PCM16), to compare by ear.\n"
 );
+/// The monitor's noise reduction over a recorded call, for listening side by
+/// side with the original (both 8 kHz mono PCM16; the output is the same
+/// length, delayed by receiver_core::denoise::DELAY samples).
+fn denoise_wave(input: &str, output: &str) -> Result<()> {
+    let mut bytes = fs::read(input)?;
+    receiver_core::wave::repair_pcm_header(&mut bytes);
+    let field = |at: usize, n: usize| -> u32 {
+        bytes[at..at + n]
+            .iter()
+            .rev()
+            .fold(0, |v, &b| (v << 8) | b as u32)
+    };
+    if bytes.len() < 12 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err("not a WAV file".into());
+    }
+    // Walk the chunks for the format and the samples.
+    let (mut at, mut format, mut data) = (12, None, None);
+    while at + 8 <= bytes.len() {
+        let size = field(at + 4, 4) as usize;
+        let body = at + 8..(at + 8 + size).min(bytes.len());
+        match &bytes[at..at + 4] {
+            b"fmt " if body.len() >= 16 => format = Some(body.clone()),
+            b"data" => data = Some(body.clone()),
+            _ => {}
+        }
+        at = body.end + (size & 1);
+    }
+    let (Some(format), Some(data)) = (format, data) else {
+        return Err("WAV without fmt or data".into());
+    };
+    let f = format.start;
+    if field(f, 2) != 1 || field(f + 2, 2) != 1 || field(f + 4, 4) != 8000 || field(f + 14, 2) != 16
+    {
+        return Err("expected a recorded call: 8 kHz mono PCM16".into());
+    }
+    let mut pcm: Vec<i16> = bytes[data]
+        .chunks_exact(2)
+        .map(|b| i16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    let mut denoiser = receiver_core::denoise::Denoiser::default();
+    for frame in pcm.chunks_mut(320) {
+        denoiser.process(frame);
+    }
+    let mut out = PcmWave::create(output)?;
+    out.write(&pcm)?;
+    out.finish()?;
+    println!(
+        "{} samples ({:.1} s), {} samples behind the input",
+        pcm.len(),
+        pcm.len() as f64 / 8000.0,
+        receiver_core::denoise::DELAY
+    );
+    Ok(())
+}
 fn main() {
     if let Err(e) = run() {
         eprintln!("Error: {e}");
@@ -43,6 +97,7 @@ fn run() -> Result<()> {
                 &receiver_core::presets::resolve(region(a.get(1))?)?.channels
             )?
         ),
+        Some("denoise-wave") if a.len() == 3 => denoise_wave(&a[1], &a[2])?,
         Some("inspect-wave") if a.len() == 2 => {
             let w = IqWave::open(&a[1])?;
             println!(

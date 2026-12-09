@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { AudioPlayer, Leveler, TimedRingSink } from "../../ui/audio.mjs";
+import { AudioPlayer, BandwidthExtender, Leveler, TimedRingSink } from "../../ui/audio.mjs";
 
 const pcm = Array(320).fill(8000);
 const frame = (index, epoch = 0, channel = "a") => ({ channel, epoch, index, pcm });
@@ -404,4 +404,43 @@ test("the worklet output receives each frame at the sample the node output would
   assert.equal(player.active, true);
   player.enqueue([frame(0, 1)], "a");
   assert.ok(posted.some((p) => p.message.type === "reset"));
+});
+
+test("bandwidth extension adds a faint 4–7 kHz band that follows the top of the received band", () => {
+  const rate = 48000;
+  const n = rate; // 1 s
+  // A vowel: 150 Hz harmonics up to 3.6 kHz, as the radio delivers it.
+  const voice = Float32Array.from({ length: n }, (_, i) => {
+    let v = 0;
+    for (let h = 1; h * 150 <= 3600; h++) v += Math.sin((2 * Math.PI * 150 * h * i) / rate) / Math.sqrt(h);
+    return v * 0.05;
+  });
+  const out = new BandwidthExtender(rate).process(Float32Array.from(voice));
+  // Power between two frequencies over the last half second (DFT bins).
+  const band = (x, low, high) => {
+    const m = x.length / 2;
+    let sum = 0;
+    for (let f = low; f <= high; f += 50) {
+      let re = 0,
+        im = 0;
+      for (let i = 0; i < m; i++) {
+        const p = (2 * Math.PI * f * i) / rate;
+        re += x[m + i] * Math.cos(p);
+        im -= x[m + i] * Math.sin(p);
+      }
+      sum += re * re + im * im;
+    }
+    return sum;
+  };
+  const edge = band(out, 2500, 3800);
+  const added = band(out, 4500, 7000);
+  const ratioDb = 10 * Math.log10(added / edge);
+  assert.ok(ratioDb > -24 && ratioDb < -8, `${ratioDb} dB`);
+  // Nothing was there before.
+  assert.ok(band(voice, 4500, 7000) < added * 1e-3);
+  // The received band itself is left as it was (within 1 dB).
+  const kept = 10 * Math.log10(band(out, 300, 3000) / band(voice, 300, 3000));
+  assert.ok(Math.abs(kept) < 1, `${kept} dB`);
+  // Silence stays silent.
+  assert.ok(new BandwidthExtender(rate).process(new Float32Array(4800)).every((v) => v === 0));
 });
