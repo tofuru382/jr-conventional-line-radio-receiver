@@ -12,9 +12,8 @@ pub fn dot(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let (a, b) = (&a[..n], &b[..n]);
     let mut lanes = [0.0f32; 8];
-    let (chunks_a, chunks_b) = (a.chunks_exact(8), b.chunks_exact(8));
-    let (tail_a, tail_b) = (chunks_a.remainder(), chunks_b.remainder());
-    for (x, y) in chunks_a.zip(chunks_b) {
+    let ((chunks_a, tail_a), (chunks_b, tail_b)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    for (x, y) in chunks_a.iter().zip(chunks_b) {
         for k in 0..8 {
             lanes[k] += x[k] * y[k];
         }
