@@ -81,15 +81,6 @@ struct Channel {
     audio: VecDeque<(u64, Audio)>,
     progress_us: u64,
     monitored: bool,
-    /// The monitored call's audio processing.
-    listening: Option<Listening>,
-}
-/// Processing of the monitored call's audio, from its first frame (or the
-/// first after a gap): noise reduction when on.
-struct Listening {
-    epoch: u64,
-    last: u32,
-    denoiser: Option<crate::denoise::Denoiser>,
 }
 impl Channel {
     /// A copy of this channel's status; the message history and constellation
@@ -122,42 +113,9 @@ impl Channel {
                 self.audio.pop_front();
             }
         }
-        if !monitored || !self.monitored {
-            self.listening = None;
-        }
         self.monitored = monitored;
         if monitored {
-            let denoise = crate::denoise::enabled();
-            for (_, mut a) in self.audio.drain(..) {
-                Self::listen(&mut self.listening, &mut a, denoise);
-                audio.push(a);
-            }
-        }
-    }
-    /// When `denoise`, cleans one frame of the monitored call; a new call
-    /// (epoch) or a gap in it starts afresh, so the end of one call never
-    /// leaks into the next.
-    fn listen(state: &mut Option<Listening>, a: &mut Audio, denoise: bool) {
-        let continues = state
-            .as_ref()
-            .is_some_and(|s| s.epoch == a.epoch && s.last.wrapping_add(1) == a.index);
-        let s = match state {
-            Some(s) if continues => s,
-            _ => state.insert(Listening {
-                epoch: a.epoch,
-                last: a.index,
-                denoiser: None,
-            }),
-        };
-        s.last = a.index;
-        if denoise {
-            let chime = a.tone.iter().any(|&t| t);
-            a.speech = s
-                .denoiser
-                .get_or_insert_with(Default::default)
-                .process(&mut a.pcm, chime);
-        } else {
-            s.denoiser = None;
+            audio.extend(self.audio.drain(..).map(|(_, a)| a));
         }
     }
 }
@@ -534,7 +492,6 @@ impl Session {
                     audio: VecDeque::new(),
                     progress_us: 0,
                     monitored: false,
-                    listening: None,
                 }))
             })
             .collect();
@@ -2020,45 +1977,6 @@ mod tests {
     }
 
     #[test]
-    fn monitor_audio_processing_follows_one_call_and_restarts_for_the_next() {
-        let frame = |epoch, index| Audio {
-            channel: "c".into(),
-            epoch,
-            index,
-            pcm: vec![500; 320],
-            speech: Vec::new(),
-            tone: Vec::new(),
-        };
-        let cleaned = |state: &Option<Listening>| {
-            state
-                .as_ref()
-                .and_then(|s| s.denoiser.as_ref())
-                .map(|d| d.samples())
-        };
-        let mut state = None;
-        let mut a = frame(3, 10);
-        Channel::listen(&mut state, &mut a, true);
-        assert_eq!(a.speech.len(), 4);
-        assert_eq!(a.pcm.len(), 320);
-        assert_eq!(cleaned(&state), Some(320));
-        let mut b = frame(3, 11);
-        Channel::listen(&mut state, &mut b, true);
-        assert_eq!(cleaned(&state), Some(640));
-        // A gap starts afresh too.
-        let mut gap = frame(3, 13);
-        Channel::listen(&mut state, &mut gap, true);
-        assert_eq!(cleaned(&state), Some(320));
-        let mut c = frame(4, 0);
-        Channel::listen(&mut state, &mut c, true);
-        assert_eq!(cleaned(&state), Some(320));
-        // Noise reduction off: the audio is not cleaned.
-        let mut d = frame(4, 1);
-        Channel::listen(&mut state, &mut d, false);
-        assert!(d.speech.is_empty());
-        assert_eq!(d.pcm, vec![500; 320]);
-        assert_eq!(cleaned(&state), None);
-    }
-    #[test]
     fn a_failing_channel_restarts_or_stops_alone() {
         // Own channel ids: other tests run sessions concurrently.
         let configs: Vec<_> = crate::pipeline::presets("west")
@@ -2438,7 +2356,6 @@ mod tests {
                         },
                         progress_us: 400_000,
                         monitored: false,
-                        listening: None,
                         audio: VecDeque::from([(
                             200_000,
                             Audio {
@@ -2446,8 +2363,6 @@ mod tests {
                                 epoch: 0,
                                 index: 0,
                                 pcm: vec![42; 320],
-                                speech: Vec::new(),
-                                tone: Vec::new(),
                             },
                         )]),
                     }))
@@ -2528,8 +2443,6 @@ mod tests {
                             epoch: 0,
                             index,
                             pcm: vec![42; 320],
-                            speech: Vec::new(),
-                            tone: Vec::new(),
                         },
                     ));
                 }
@@ -2613,8 +2526,6 @@ mod tests {
                 epoch: 0,
                 index: 1,
                 pcm: vec![42; 320],
-                speech: Vec::new(),
-                tone: Vec::new(),
             },
         ));
         c.progress_us = 2_000_000;

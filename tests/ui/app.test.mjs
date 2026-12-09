@@ -727,65 +727,14 @@ test("volume leveling is remembered and raises quiet live audio", async (t) => {
   app.setSnapshot({ status: { ...status(), selected_channel: id }, audio: [quiet(0), quiet(1)] });
   await app.poll();
   assert.deepEqual(app.playback.slice(-1), [600 / 32768]);
-  // Turned on (here from the compact view): later frames play louder (after
-  // the first 200 ms of the speech, which are measured first).
+  // Turned on (here from the compact view): later frames play louder.
   $("quick-level").checked = true;
   $("quick-level").dispatchEvent(new app.w.Event("change"));
   assert.equal($("auto-level").checked, true);
   assert.equal(app.w.localStorage.getItem("jr-clrr.level"), "on");
-  app.setSnapshot({
-    status: { ...status(), selected_channel: id },
-    audio: [2, 3, 4, 5, 6, 7, 8, 9].map(quiet),
-  });
+  app.setSnapshot({ status: { ...status(), selected_channel: id }, audio: [quiet(2), quiet(3)] });
   await app.poll();
   assert.ok(app.playback.at(-1) > (600 / 32768) * 2);
-});
-test("AI noise reduction is on unless turned off, and is remembered", async (t) => {
-  const fresh = await setup(t, { platformInfo: { android: true, soapy: false } });
-  assert.equal(fresh.$("auto-denoise").checked, true);
-  assert.equal(fresh.$("quick-denoise").checked, true);
-  assert.deepEqual(
-    fresh.calls.filter((c) => c.command === "set_noise_reduction").map((c) => c.args.enabled),
-    [true],
-  );
-  // Turned off from the compact view: the receiver is told and it is kept.
-  fresh.$("quick-denoise").checked = false;
-  fresh.$("quick-denoise").dispatchEvent(new fresh.w.Event("change"));
-  assert.equal(fresh.$("auto-denoise").checked, false);
-  assert.equal(fresh.w.localStorage.getItem("jr-clrr.denoise"), "off");
-  assert.equal(fresh.calls.filter((c) => c.command === "set_noise_reduction").at(-1).args.enabled, false);
-  const later = await setup(t, { platformInfo: { android: true, soapy: false }, storage: { "jr-clrr.denoise": "off" } });
-  assert.equal(later.$("auto-denoise").checked, false);
-  assert.equal(later.calls.filter((c) => c.command === "set_noise_reduction").at(-1).args.enabled, false);
-});
-test("voice resynthesis is on unless turned off, and is remembered", async (t) => {
-  const fresh = await setup(t, { platformInfo: { android: true, soapy: false } });
-  const sent = (app) =>
-    app.calls.filter((c) => c.command === "set_voice_resynthesis").map((c) => c.args.enabled);
-  assert.equal(fresh.$("voice-resynthesis").checked, true);
-  assert.deepEqual(sent(fresh), [true]);
-  fresh.$("voice-resynthesis").checked = false;
-  fresh.$("voice-resynthesis").dispatchEvent(new fresh.w.Event("change"));
-  assert.equal(fresh.w.localStorage.getItem("jr-clrr.voice"), "off");
-  assert.deepEqual(sent(fresh), [true, false]);
-  const later = await setup(t, {
-    platformInfo: { android: true, soapy: false },
-    storage: { "jr-clrr.voice": "off" },
-  });
-  assert.equal(later.$("voice-resynthesis").checked, false);
-  assert.deepEqual(sent(later), [false]);
-});
-test("the leveling follows the noise reduction's speech probabilities", async (t) => {
-  const app = await setup(t, { platformInfo: { android: true, soapy: false } });
-  const { $ } = app;
-  $("listen").checked = true;
-  await app.click("start");
-  const id = status().selected_channel ?? presets[0].id;
-  // Loud, but heard as no speech: not raised, and turned down after 160 ms.
-  const noise = (index) => ({ channel: id, epoch: 0, index, pcm: Array(320).fill(6000), speech: [0, 0, 0, 0] });
-  app.setSnapshot({ status: { ...status(), selected_channel: id }, audio: Array.from({ length: 15 }, (_, i) => noise(i)) });
-  await app.poll();
-  assert.ok(Math.abs(app.playback.at(-1)) < (6000 / 32768) * 0.6, `${app.playback.at(-1) * 32768}`);
 });
 test("receive targets, the monitored channel and auto-select survive reloading the preset", async (t) => {
   const app = await setup(t, { platformInfo: { android: true, soapy: false } });

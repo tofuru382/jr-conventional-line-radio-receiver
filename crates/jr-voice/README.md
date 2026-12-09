@@ -196,34 +196,9 @@ frames. Within-block gain slopes, power normalization, the inferred gain curve,
 peak limiting, and round-to-nearest-even quantization produce PCM16. Fades at
 reception gaps use 80 samples, as described below.
 
-Speech, passenger broadcast chimes, and call channel chimes use this same pipeline,
-but during chimes the CELP core's own output plays: the synthesis is made for speech,
-draws a held note down by 8–11 dB and, shaping each frame from those around it,
-lets neighbouring notes sound into it. [`chime.rs`](src/chime.rs) examines the core's
-output every 10 ms: the strongest peak of the last 64 ms either carries a third of the
-energy and moves under 0.4 %, or carries 85 % of it with its second harmonic under
-−21 dB, and has no fundamental at a half
-or a third of its frequency, in 8 of the last 12 steps. With the lookahead, the switch
-covers 3 frames before a chime to 7 after, crossfading over the first 10 ms. Outputs
-carry it as `chime`, which the receiver's level control uses.
-Chimes come before the talk, so held tones play as chimes only until 1.5 s of other
-sound (louder than about −45 dBFS) has played in the stream (a broadcast chimed twice,
-4.6 s apart, before it spoke), and only once a tone has held for 3 frames in a row (a
-held vowel passed for one for a frame or two). A held sound later in a call is behind
-the speaker: on recorded D2 calls a chime-like warning
-(789 Hz then 586 Hz, about 0.3 s each, once a second, under the talk; every frame decoded
-without errors, so it was transmitted). [`background.rs`](src/synthesis/background.rs)
-takes it out of what plays: each 40 ms it finds the core's peaks standing 8 dB above
-their surroundings, follows them, and takes one that stays within 8 Hz for 0.2 s, at
-400 Hz or above, with nothing within 15 dB at a half or a third of it (a voice's
-harmonic), and held at the same pitch (±1.5 %) 0.4–2 s before, for the warning
-(a broadcast repeating its opening chime does so 2.8 s or more later); that
-tone and its harmonics are notched (70 Hz wide) until 3 s after it was last held. The
-first one or two notes of each warning still play. On the recorded calls the warning's
-tones went from 14–22 dB above their surroundings to below them; nothing else was
-notched.
-`rendering::set_plain(true)` plays every frame, speech included, from the core.
-Model coefficients are fixed during decoding; only
+Speech, passenger broadcast chimes, and call channel chimes use this same pipeline.
+There is no chime classifier, separate melody generator, sinusoidal chime bank,
+or speech/chime crossfade. Model coefficients are fixed during decoding; only
 per-stream state changes. All coefficients and tables are packaged with the crate;
 inference needs neither a GPU nor an external model service.
 

@@ -53,15 +53,6 @@ pub struct Audio {
     pub epoch: u64,
     pub index: u32,
     pub pcm: Vec<i16>,
-    /// Per 10 ms of `pcm`, the noise reduction's probability that it is
-    /// speech (monitor audio with noise reduction on; otherwise empty).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub speech: Vec<f32>,
-    /// Per 10 ms of `pcm`, whether it is a chime (the voice decoder plays
-    /// chimes as the CELP core decodes them; the level control neither
-    /// raises them nor takes them for speech).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub tone: Vec<bool>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct Received {
@@ -571,8 +562,6 @@ impl Pipeline {
                 epoch: self.status.epoch,
                 index: out.index,
                 pcm: out.pcm.to_vec(),
-                speech: Vec::new(),
-                tone: vec![out.chime; out.pcm.len().div_ceil(80)],
             });
         }
         audio

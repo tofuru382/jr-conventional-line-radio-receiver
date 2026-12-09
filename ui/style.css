@@ -1991,7 +1991,6 @@ button.stop {
   align-items: center;
 }
 .quick-volume {
-  grid-column: 1 / -1;
   display: flex;
   align-items: center;
   gap: 8px;

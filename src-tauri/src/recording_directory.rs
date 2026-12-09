@@ -101,8 +101,6 @@ mod tests {
             epoch: 0,
             index: 0,
             pcm: vec![1; 320],
-            speech: Vec::new(),
-            tone: Vec::new(),
         });
         assert_eq!(recorder.stop().state, "completed");
         let metadata = PathBuf::from(first.directory.unwrap()).join("session.json");

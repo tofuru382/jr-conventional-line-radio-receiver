@@ -1,7 +1,6 @@
 pub mod afc;
 mod coding;
 pub mod data;
-pub mod denoise;
 pub mod diag;
 pub mod frame;
 pub mod gain;

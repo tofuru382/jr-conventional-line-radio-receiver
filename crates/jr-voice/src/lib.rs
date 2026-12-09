@@ -2,7 +2,6 @@
 // Explicit indexed loops make the binary32 reduction order auditable.
 #![allow(clippy::needless_range_loop)]
 mod celp;
-mod chime;
 mod correction;
 mod excitation;
 mod models;
@@ -13,19 +12,6 @@ mod plan_target;
 mod planner;
 mod predictor;
 pub mod receiver;
-/// Which output plays (see `synthesis::Pipeline::play`).
-pub mod rendering {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static PLAIN: AtomicBool = AtomicBool::new(false);
-    /// Whether every frame plays as the CELP core decodes it, without the
-    /// learned resynthesis (chimes always do).
-    pub fn plain() -> bool {
-        PLAIN.load(Ordering::Relaxed)
-    }
-    pub fn set_plain(on: bool) {
-        PLAIN.store(on, Ordering::Relaxed);
-    }
-}
 /// Packet loss concealment setting (see [`stream`]'s `conceal`).
 pub mod plc {
     use std::sync::atomic::{AtomicU32, Ordering};
