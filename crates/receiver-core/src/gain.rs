@@ -535,6 +535,10 @@ impl GainOptimizer {
     /// Counts the good frames of the windows whose frames are decided.
     fn hear(&mut self, span: (u64, u64), count: FrameCount) {
         self.pending.push_back(span);
+        // Channels far behind (or stopped): keep only the latest windows.
+        while self.pending.len() > 8 * QUIET_WINDOWS {
+            self.pending.pop_front();
+        }
         while let Some(&(from, to)) = self.pending.front() {
             let Some(frames) = count(from, to) else {
                 break;
