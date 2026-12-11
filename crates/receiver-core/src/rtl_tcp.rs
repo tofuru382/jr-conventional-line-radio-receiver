@@ -36,6 +36,10 @@ pub struct Config {
     /// the highest gain that does not clip (see `crate::gain`).
     #[serde(default)]
     pub gain_optimize: bool,
+    /// With `gain_optimize`: the gain to start at, the one the optimizer
+    /// settled on last time (see `crate::gain::GainOptimizer::new`).
+    #[serde(default)]
+    pub gain_start_db: Option<f64>,
 }
 fn default_reconnect_seconds() -> u32 {
     RECONNECT_LIMIT.as_secs() as u32
@@ -679,6 +683,7 @@ mod tests {
             reconnect_seconds: 60,
             bias_tee: false,
             gain_optimize: false,
+            gain_start_db: None,
         }
     }
     fn header(s: &mut TcpStream) {

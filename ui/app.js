@@ -1918,9 +1918,10 @@ function detail(s) {
         ? "探索中"
         : "待機";
   $("sync").classList.toggle("locked", !!s?.frame_locked && running);
-  $("level").textContent = s?.iq_samples
-    ? `${s.input_dbfs.toFixed(1)} dBFS`
-    : "—";
+  // While the input delivers nothing (a pulled cable), the last level is
+  // not current.
+  $("level").textContent =
+    s?.iq_samples && !lastSnapshot?.input_stalled ? `${s.input_dbfs.toFixed(1)} dBFS` : "—";
   $("evm").textContent = s?.constellation.length
     ? `${s.evm_percent.toFixed(1)} %`
     : "—";
@@ -2291,18 +2292,15 @@ function adoptMacDefaults() {
 // What the phone saw when the built-in driver asked for the dongle. A dongle
 // that is not there yet (or bounced off USB just then) is waited for: the
 // session takes it once it is plugged in.
-// Android, built-in driver: while the session waits for the dongle (at the
-// start, or after it left USB), say so at once; the session takes it as soon
-// as it is plugged in, and the message goes then.
-const usbMissing = {
-  starting: "ドングルが見つかりません。挿すと受信を始めます。",
-  lost: "ドングルが外れました。挿し直すと受信を再開します。",
-};
+// Android, built-in driver: while the session waits for the dongle at the
+// start, say so at once; the session takes it as soon as it is plugged in,
+// and the message goes then. A dongle lost while receiving shows only as
+// 再接続中 (no error line): reception resumes by itself once it is back.
+const usbMissing = "ドングルが見つかりません。挿すと受信を始めます。";
 const usbWait = { checked: 0, absent: false, shown: "" };
 function renderUsbWait(s) {
   const usb = platform.android && $("input-kind").value === "usb" && s.running;
-  const starting = usb && s.state === "starting";
-  const waiting = usb && (s.reconnecting || starting);
+  const waiting = usb && s.state === "starting";
   if (waiting && Date.now() - usbWait.checked >= 1000) {
     usbWait.checked = Date.now();
     try {
@@ -2319,7 +2317,7 @@ function renderUsbWait(s) {
     usbWait.shown = "";
     return;
   }
-  const message = starting ? usbMissing.starting : usbMissing.lost;
+  const message = usbMissing;
   if (usbWait.shown !== message && (!usbWait.shown || $("error").textContent === usbWait.shown || $("error").hidden)) {
     usbWait.shown = message;
     fail(message);
@@ -2446,6 +2444,7 @@ async function startReception() {
     values.kind = $("input-kind").value;
     values.bias_tee = biasTee();
     values.wave_fast = $("wave-fast").checked;
+    values.gain_start = rememberedGain(values.kind);
     const activeChannels = channels.filter((c) => enabled.has(c.id));
     const input = makeInput(values, activeChannels);
     busy = true;
@@ -2621,14 +2620,36 @@ function measuredRate(s) {
 // After a session, the automatic frequency correction it settled on can be
 // kept as the tuner's ppm correction for the next start.
 // Automatic gain by the noise floor (自動ゲインの方式): what it is doing.
+// It sweeps only while nothing decodes, so a sweep disturbs nothing heard.
 function renderGainStatus(g) {
   const shown = running && !$("gain-auto-group").hidden && $("gain").value.trim() === "" && g;
   const text = !shown
     ? ""
     : g.phase === "sweeping"
-      ? `${g.note ?? "最適なゲインを探しています"}…（30 秒ほど受信が乱れることがあります）`
+      ? `${g.note ?? "最適なゲインを探しています"}…`
       : g.note ?? (g.gain_db != null ? `ゲイン ${g.gain_db.toFixed(1)} dB` : "");
   if ($("gain-status").textContent !== text) $("gain-status").textContent = text;
+  rememberGain(shown && g);
+}
+// The gain the optimizer settled on, per input, so that the next start
+// begins there instead of searching (crate::gain::GainOptimizer::new).
+const gainStartKey = (kind) => `jr-clrr.gain-start.${kind}`;
+function rememberGain(g) {
+  if (!g || g.phase !== "tracking" || !Number.isFinite(g.gain_db)) return;
+  const key = gainStartKey($("input-kind").value);
+  try {
+    if (localStorage.getItem(key) !== String(g.gain_db)) localStorage.setItem(key, String(g.gain_db));
+  } catch {
+    // Storage may be unavailable; the next start then begins at the default.
+  }
+}
+function rememberedGain(kind) {
+  try {
+    const value = Number(localStorage.getItem(gainStartKey(kind)) ?? NaN);
+    return Number.isFinite(value) ? value : null;
+  } catch {
+    return null;
+  }
 }
 $("gain").addEventListener("input", lockSettings);
 function renderPpmSuggestion() {

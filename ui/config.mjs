@@ -64,6 +64,11 @@ export function makeTuning(values, kind) {
     gain_optimize: values.gain_auto !== "max",
   };
 }
+// The gain the automatic gain settled on last time, to start there.
+function startGain(values) {
+  const gain = values.gain_start;
+  return typeof gain === "number" && Number.isFinite(gain) && gain >= 0 && gain <= 60 ? gain : null;
+}
 export function makeInput(values, channels) {
   const bad = (field, message) => {
     throw new InputError(field, message);
@@ -122,6 +127,7 @@ export function makeInput(values, channels) {
         ppm: number("ppm", -488, 488, true),
         bias_tee: values.bias_tee === true,
         gain_optimize: values["gain-auto"] !== "max",
+        gain_start_db: startGain(values),
       },
     };
   }
@@ -155,6 +161,7 @@ export function makeInput(values, channels) {
         ppm,
         bias_tee: values.bias_tee === true,
         gain_optimize: values["gain-auto"] !== "max",
+        gain_start_db: startGain(values),
       },
     };
   }

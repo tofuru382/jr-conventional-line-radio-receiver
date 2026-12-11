@@ -47,6 +47,10 @@ pub struct Config {
     /// the highest gain that does not clip (see `crate::gain`).
     #[serde(default)]
     pub gain_optimize: bool,
+    /// With `gain_optimize`: the gain to start at, the one the optimizer
+    /// settled on last time (see `crate::gain::GainOptimizer::new`).
+    #[serde(default)]
+    pub gain_start_db: Option<f64>,
 }
 /// Ten minutes: a dongle the phone stopped powering only returns once it is
 /// replugged, and a person needs longer than a minute to notice and do that.
@@ -308,7 +312,7 @@ pub struct Usb {
     lost_at: Option<Instant>,
     cause: String,
     pub failed_attempts: u32,
-    /// Why the last reconnection attempt failed (shown while reconnecting).
+    /// Why the last reconnection attempt failed (in the error when it gives up).
     last_failure: Option<String>,
     pub reconnects: u64,
     /// Transfer errors already noted, and when (notes at most once a second).
@@ -483,18 +487,14 @@ impl Usb {
         Ok(())
     }
     /// For the status line: tuner, V4 handling, gain and recovered USB errors.
+    /// While reconnecting, the state says so; how the dongle was lost goes
+    /// only to the diagnostic notes (`crate::diag`), not on the screen.
     pub fn info(&self) -> String {
         let errors =
             self.transfer_errors + self.rx.as_ref().map_or(0, |rx| rx.stats().transfer_errors);
         let mut info = self.info.clone();
         if let Some(gain) = &self.auto_gain {
             info += &format!(" · ゲイン 自動 {} dB", gain_at(gain.index));
-        }
-        if self.rx.is_none() {
-            info += &format!(" · 再接続中: {}", self.cause);
-            if let Some(failure) = &self.last_failure {
-                info += &format!("（再接続 {} 回失敗: {failure}）", self.failed_attempts);
-            }
         }
         if errors > 0 {
             info += &format!(" · USB 転送エラー {errors} 回（自動回復）");
@@ -722,6 +722,7 @@ mod tests {
             reconnect_seconds: 60,
             bias_tee: false,
             gain_optimize: false,
+            gain_start_db: None,
         }
     }
 

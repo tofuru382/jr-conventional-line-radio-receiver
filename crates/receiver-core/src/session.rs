@@ -58,6 +58,8 @@ pub struct UsbRadio {
     pub bias_tee: bool,
     #[serde(default)]
     pub gain_optimize: bool,
+    #[serde(default)]
+    pub gain_start_db: Option<f64>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -234,7 +236,14 @@ pub struct Overview {
     /// Why the last tuning change while receiving could not be applied.
     #[serde(default)]
     pub control_error: Option<String>,
+    /// The input is reconnecting or has delivered nothing for
+    /// [`INPUT_STALE`] (a cable pulled): the channels' figures and symbols
+    /// are not current, and are shown as not synchronised.
+    #[serde(default)]
+    pub input_stalled: bool,
 }
+/// A live input that delivered nothing for this long is taken as stalled.
+const INPUT_STALE: Duration = Duration::from_millis(1500);
 struct Shared {
     state: String,
     error: Option<String>,
@@ -243,6 +252,8 @@ struct Shared {
     overflows: u64,
     progress: f64,
     reconnection: (bool, u32, u64),
+    /// When the input last delivered samples (see [`INPUT_STALE`]).
+    last_samples: Option<Instant>,
     input_rate: f64,
     /// Diagnostic raw IQ capture: requested file and sample count, and the
     /// latest capture's state.
@@ -485,6 +496,7 @@ impl Session {
             overflows: 0,
             progress: 0.0,
             reconnection: (false, 0, 0),
+            last_samples: None,
             input_rate: 0.0,
             iq_request: None,
             iq: None,
@@ -607,6 +619,9 @@ impl Session {
         take_audio: bool,
     ) -> (Overview, Vec<Audio>) {
         let s = crate::lock(&self.shared);
+        let running = matches!(s.state.as_str(), "starting" | "receiving");
+        let stalled = running
+            && (s.reconnection.0 || s.last_samples.is_some_and(|t| t.elapsed() >= INPUT_STALE));
         let (preferred, active_calls) = crate::lock(&self.monitor).snapshot();
         let selected = if automatic {
             preferred.as_deref().or(selected)
@@ -623,12 +638,20 @@ impl Session {
                 if take_audio {
                     c.route_audio(monitored, &mut audio);
                 }
-                c.status_copy(monitored)
+                let mut copy = c.status_copy(monitored);
+                if stalled {
+                    // The last figures stay until the input is back; they
+                    // must not look like live reception meanwhile.
+                    copy.status.frame_locked = false;
+                    copy.status.carrier_locked = false;
+                    copy.status.constellation.clear();
+                }
+                copy
             })
             .collect();
         (
             Overview {
-                running: matches!(s.state.as_str(), "starting" | "receiving"),
+                running,
                 state: s.state.clone(),
                 error: s.error.clone(),
                 sample_rate: s.rate,
@@ -654,6 +677,7 @@ impl Session {
                 },
                 invalid_blocks: s.invalid_blocks,
                 control_error: s.control_error.clone(),
+                input_stalled: stalled,
             },
             audio,
         )
@@ -1262,6 +1286,13 @@ fn run(
         Input::Sdr { radio } => (radio.gain_db, false),
         Input::Wave { .. } => (None, false),
     };
+    // Where the optimizer starts: the gain the app remembered, then the
+    // optimizer's own last gain when it is started again.
+    let mut gain_start = match &config.input {
+        Input::RtlTcp { radio } => radio.gain_start_db,
+        Input::Usb { radio } => radio.gain_start_db,
+        _ => None,
+    };
     let channel_bins: Vec<usize> = placements.iter().filter_map(|p| p.2).collect();
     let mut optimizer: Option<crate::gain::GainOptimizer> = None;
     let mut optimizer_wanted = optimize && user_gain.is_none();
@@ -1296,7 +1327,9 @@ fn run(
                 }
                 crate::lock(shared).control_error = outcome.err();
                 if gain_changed || optimize_changed {
-                    optimizer = None;
+                    if let Some(opt) = optimizer.take() {
+                        gain_start = opt.status().gain_db.or(gain_start);
+                    }
                     if let Some(bank) = channelizer.as_mut() {
                         bank.set_measuring(false);
                     }
@@ -1315,7 +1348,7 @@ fn run(
                         Err("この入力・チューナーでは使えません（従来の自動で受信します）")
                     }
                     (Some(table), Some(bank)) => {
-                        match crate::gain::GainOptimizer::new(table, rate) {
+                        match crate::gain::GainOptimizer::new(table, rate, gain_start) {
                             Some((opt, first)) => {
                                 bank.set_measuring(true);
                                 let outcome = source.apply(&Control {
@@ -1354,10 +1387,15 @@ fn run(
                 other => other,
             };
             let reconnection = source.reconnection();
-            if crate::lock(shared).reconnection != reconnection {
+            {
                 let mut s = crate::lock(shared);
-                s.reconnection = reconnection;
-                s.source_info = source.info();
+                if matches!(read, Some(Read::Samples(_))) {
+                    s.last_samples = Some(Instant::now());
+                }
+                if s.reconnection != reconnection {
+                    s.reconnection = reconnection;
+                    s.source_info = source.info();
+                }
             }
             match read {
                 None => break,
@@ -1837,6 +1875,7 @@ mod tests {
                 overflows: 0,
                 progress: 0.0,
                 reconnection: (false, 0, 0),
+                last_samples: None,
                 input_rate: 0.0,
                 iq_request: None,
                 iq: None,
@@ -2103,6 +2142,7 @@ mod tests {
                         reconnect_seconds: 0,
                         bias_tee: false,
                         gain_optimize: true,
+                        gain_start_db: None,
                     },
                 },
                 channels,
@@ -2121,9 +2161,16 @@ mod tests {
         )
         .unwrap();
         let start = Instant::now();
+        // It starts at the default gain; with nothing decoded (noise only),
+        // a sweep follows.
         let status = loop {
             let status = session.status(None, false);
-            if let Some(g) = status.gain.as_ref().filter(|g| g.phase == "tracking") {
+            if let Some(g) = status.gain.as_ref().filter(|g| {
+                g.phase == "tracking"
+                    && g.note
+                        .as_deref()
+                        .is_some_and(|n| n.contains("雑音の量から"))
+            }) {
                 break g.clone();
             }
             assert!(
@@ -2135,14 +2182,14 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         };
         let set = crate::lock(&applied).clone();
-        // Eleven sweep gains from low to high, then the choice: the floor
-        // stands 8 dB above the ADC's from about 37 dB.
-        assert_eq!(set.len(), 12, "{set:?}");
-        assert!(set[..11].windows(2).all(|w| w[0] < w[1]), "{set:?}");
-        let chosen = set[11].unwrap();
+        // The start gain, eleven sweep gains from low to high, then the
+        // choice: the floor stands 8 dB above the ADC's from about 37 dB.
+        assert_eq!(set.len(), 13, "{set:?}");
+        assert_eq!(set[0], Some(crate::gain::START_DB), "{set:?}");
+        assert!(set[1..12].windows(2).all(|w| w[0] < w[1]), "{set:?}");
+        let chosen = set[12].unwrap();
         assert!((36.0..=41.0).contains(&chosen), "{set:?}");
         assert_eq!(status.gain_db, Some(chosen));
-        assert!(status.note.unwrap().contains("雑音の量から"));
         // Turning it off hands the gain back to the source's own automatic
         // gain; a ppm change alone leaves the gain alone.
         session
@@ -2166,7 +2213,87 @@ mod tests {
             })
             .unwrap();
         thread::sleep(Duration::from_millis(300));
-        assert_eq!(crate::lock(&applied)[12..], [None]);
+        // (A trial may have come between: one hand-back, and last.)
+        let after = crate::lock(&applied)[13..].to_vec();
+        assert_eq!(after.iter().filter(|g| g.is_none()).count(), 1, "{after:?}");
+        assert_eq!(after.last(), Some(&None), "{after:?}");
+        session.stop();
+    }
+
+    /// A pulled cable: the input stops delivering. The channels' last
+    /// figures must not look like live reception meanwhile, and they come
+    /// back with the samples.
+    #[test]
+    fn a_stalled_input_shows_no_live_symbols_until_samples_return() {
+        let (release, permits) = mpsc::channel();
+        let channels: Vec<_> = crate::pipeline::presets("east")
+            .into_iter()
+            .take(2)
+            .map(|mut c| {
+                c.id = format!("stall-{}", c.id);
+                c
+            })
+            .collect();
+        let session = Session::start_with_source(
+            Config {
+                input: Input::RtlTcp {
+                    radio: crate::rtl_tcp::Config {
+                        host: "127.0.0.1".into(),
+                        port: 1234,
+                        sample_rate: 240_000,
+                        center_hz: 352_603_125,
+                        gain_db: Some(30.0),
+                        ppm: 0,
+                        reconnect_seconds: 0,
+                        bias_tee: false,
+                        gain_optimize: false,
+                        gain_start_db: None,
+                    },
+                },
+                channels,
+            },
+            move |_, _| {
+                Ok((
+                    Source::Gated {
+                        source: Box::new(Source::Endless(0)),
+                        permits,
+                    },
+                    240000.0,
+                    352603125.0,
+                ))
+            },
+        )
+        .unwrap();
+        let delivered = |session: &Session| {
+            session
+                .status(None, false)
+                .channels
+                .iter()
+                .all(|c| c.status.iq_samples > 0)
+        };
+        let start = Instant::now();
+        while !delivered(&session) {
+            release.send(()).unwrap();
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!session.status(None, false).input_stalled);
+        // Nothing for two seconds.
+        thread::sleep(Duration::from_millis(2000));
+        let status = session.status(None, false);
+        assert!(status.running);
+        assert!(status.input_stalled);
+        assert!(status
+            .channels
+            .iter()
+            .all(|c| !c.status.frame_locked && c.status.constellation.is_empty()));
+        // Samples again.
+        let start = Instant::now();
+        while session.status(None, false).input_stalled {
+            release.send(()).unwrap();
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(10));
+        }
         session.stop();
     }
 
@@ -2184,6 +2311,7 @@ mod tests {
                 reconnect_seconds: 60,
                 bias_tee: false,
                 gain_optimize: false,
+                gain_start_db: None,
             },
         };
         let held = queue_capacity(&input) * block_samples(240_000.0);
@@ -2379,6 +2507,7 @@ mod tests {
                 overflows: 0,
                 progress: 0.0,
                 reconnection: (false, 0, 0),
+                last_samples: None,
                 input_rate: 0.0,
                 iq_request: None,
                 iq: None,

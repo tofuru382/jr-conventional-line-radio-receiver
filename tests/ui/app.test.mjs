@@ -675,20 +675,25 @@ test("Android says at once that the dongle is missing, and the message goes when
   app.setSnapshot({ status: status(), audio: [] });
   await app.poll();
   assert.equal($("error").hidden, true);
-  // Lost while receiving: shown on the first poll, not after a delay.
+  // Lost while receiving: only the state says so (no error line), and the
+  // reconnect cause is not shown either.
   attached = false;
   now += 5000;
-  app.setSnapshot({ status: { ...status(), reconnecting: true }, audio: [] });
+  app.setSnapshot({
+    status: { ...status(), reconnecting: true, input_stalled: true, source_info: "R828D　RTL-SDR Blog V4" },
+    audio: [],
+  });
   await app.poll();
-  assert.equal($("error").textContent, "ドングルが外れました。挿し直すと受信を再開します。");
+  assert.equal($("error").hidden, true);
   assert.equal($("state").textContent, "再接続中");
+  assert.doesNotMatch($("capture-info").textContent, /USB|外れ|ゲイン変更/);
   // A poll that fails (e.g. while in the background) changes nothing.
   app.setSnapshot(() => {
     throw new Error("IPC timeout");
   });
   await app.poll();
-  assert.equal($("error").textContent, "ドングルが外れました。挿し直すと受信を再開します。");
-  // Giving up replaces it with the error that stopped reception.
+  assert.equal($("error").hidden, true);
+  // Giving up shows the error that stopped reception.
   app.setSnapshot({
     status: { ...status(), running: false, state: "failed", error: "USB: 受信を開始できません" },
     audio: [],
@@ -2758,7 +2763,7 @@ test("the automatic gain method is offered for RTL-TCP and USB, sent live and sa
   const at = (gain) => ({ status: { ...status(), gain }, audio: [] });
   ui.setSnapshot(at({ phase: "sweeping", gain_db: 7.7, note: "最適なゲインを探しています", floor_rise_db: null }));
   await ui.poll();
-  assert.equal($("gain-status").textContent, "最適なゲインを探しています…（30 秒ほど受信が乱れることがあります）");
+  assert.equal($("gain-status").textContent, "最適なゲインを探しています…");
   ui.setSnapshot(at({ phase: "tracking", gain_db: 29.7, note: "受信できたフレームの多い 29.7 dB を選びました（毎秒 320 フレーム）", floor_rise_db: 6.0 }));
   await ui.poll();
   assert.match($("gain-status").textContent, /^受信できたフレームの多い 29\.7 dB/);
@@ -2776,6 +2781,42 @@ test("the automatic gain method is offered for RTL-TCP and USB, sent live and sa
   await ui.click("start");
   await ui.change("input-kind", "wave");
   assert.equal($("gain-auto-group").hidden, true);
+});
+test("the gain the optimizer settles on is where the next start begins", async (t) => {
+  const ui = await setup(t);
+  const { $ } = ui;
+  await ui.click("start");
+  let started = ui.calls.filter((c) => c.command === "start").at(-1).args;
+  assert.equal(JSON.stringify(started).includes('"gain_start_db":null'), true, JSON.stringify(started));
+  const at = (gain) => ({ status: { ...status(), gain }, audio: [] });
+  // A sweep is not remembered; where it settles is.
+  ui.setSnapshot(at({ phase: "sweeping", gain_db: 7.7, note: "最適なゲインを探しています", floor_rise_db: null }));
+  await ui.poll();
+  assert.equal(ui.w.localStorage.getItem("jr-clrr.gain-start.rtl_tcp"), null);
+  ui.setSnapshot(at({ phase: "tracking", gain_db: 37.2, note: "雑音の量から 37.2 dB を選びました", floor_rise_db: 8.1 }));
+  await ui.poll();
+  assert.equal(ui.w.localStorage.getItem("jr-clrr.gain-start.rtl_tcp"), "37.2");
+  // Stopped, then started again.
+  await ui.click("start");
+  ui.setSnapshot({ status: { ...status(), running: false, state: "stopped" }, audio: [] });
+  await ui.poll();
+  await ui.click("start");
+  started = ui.calls.filter((c) => c.command === "start").at(-1).args;
+  assert.equal(JSON.stringify(started).includes('"gain_start_db":37.2'), true, JSON.stringify(started));
+});
+test("while the input delivers nothing, the level is not shown as current", async (t) => {
+  const ui = await setup(t);
+  const { $ } = ui;
+  await ui.click("start");
+  ui.setSnapshot({ status: status(), audio: [] });
+  await ui.poll();
+  assert.equal($("level").textContent, "-10.0 dBFS");
+  ui.setSnapshot({ status: { ...status(), input_stalled: true }, audio: [] });
+  await ui.poll();
+  assert.equal($("level").textContent, "—");
+  ui.setSnapshot({ status: status(), audio: [] });
+  await ui.poll();
+  assert.equal($("level").textContent, "-10.0 dBFS");
 });
 
 test("a gain method saved by an earlier version becomes the one that checks what decodes", async (t) => {

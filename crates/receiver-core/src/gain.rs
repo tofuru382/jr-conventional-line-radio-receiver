@@ -28,15 +28,26 @@
 //! on the air then falls on every candidate alike. A pass stops early at a
 //! gain that clips heavily; higher gains would only clip more.
 //!
-//! Afterwards clipping steps the gain down at once, and the gain follows
-//! what is on the air in small steps: every [`NUDGE_EVERY_S`] while no call
-//! is active, it tries the next gain up or down for a second (alternately,
-//! or again the way it last moved) and compares the frames decoded there
-//! with those at its own gain just before and after; it moves there when
-//! clearly more decode ([`NUDGE_MARGIN`]). A call starting or clipping
-//! ends the trial at once. The full sweep is repeated, only while no call
-//! is active, when the floor has moved for a while (another place, another
-//! interference) and every half hour.
+//! A sweep swings the gain over 40 dB for half a minute, which disturbs
+//! whatever is being received. So it runs only while nothing decodes
+//! (fewer than [`MIN_GOOD_FRAMES`] good frames over [`QUIET_WINDOWS`]
+//! windows) and no call is active, and a call starting calls it off at once
+//! (back to the gain it set out from). Reception starts at the gain the app
+//! remembered from last time, or [`START_DB`]: when something decodes there,
+//! no sweep runs at all.
+//!
+//! Clipping steps the gain down at once, and the gain follows what is on the
+//! air in small steps: while no call is active, it tries a gain one or two
+//! steps up or down for a second (up and down in turn, one step and then
+//! two) and compares the frames decoded there with those at its own gain
+//! just before and after; it moves there when clearly more decode
+//! ([`NUDGE_MARGIN`]). A call starting or clipping ends the trial at once.
+//! Trials come every [`FAST_NUDGE_EVERY_S`] for the first
+//! [`FAST_NUDGES_S`], then every [`NUDGE_EVERY_S`]. While nothing decodes,
+//! the full sweep is repeated when the floor has moved for a while (another
+//! place, another interference) and every half hour.
+
+use std::collections::VecDeque;
 
 /// Gains (dB) the sweep measures; the nearest table entries are used.
 const SWEEP_DB: [f64; 11] = [
@@ -63,8 +74,20 @@ const RESWEEP_EVERY_S: f64 = 1800.0;
 const MIN_GOOD_FRAMES: u64 = 5;
 /// How long the sweep waits for the channels to decode its last point.
 const COUNT_WAIT_S: f64 = 5.0;
+/// Where reception starts without a remembered gain (dB; the nearest table
+/// entry): about where sweeps end for an RTL-SDR at 350 MHz, and low
+/// enough that a strong station only steps it down.
+pub const START_DB: f64 = 33.8;
+/// Measurement windows (0.5 s each) whose frames tell whether anything
+/// decodes; until they are in, no trial starts.
+const QUIET_WINDOWS: usize = 6;
 /// While tracking, a neighbouring gain is tried this often (s)…
 const NUDGE_EVERY_S: f64 = 20.0;
+/// …and this often for the first this many seconds of a start.
+const FAST_NUDGE_EVERY_S: f64 = 3.0;
+const FAST_NUDGES_S: f64 = 60.0;
+/// The farthest a trial goes (table steps).
+const NUDGE_REACH: usize = 2;
 /// …over this many measurement windows (as many at its own gain before
 /// and after)…
 const NUDGE_WINDOWS: usize = 2;
@@ -221,23 +244,45 @@ pub struct GainOptimizer {
     trial: Option<Trial>,
     since_nudge: u64,
     upward: bool,
-    recent: std::collections::VecDeque<(u64, u64)>,
+    /// How far the next trial goes (1 or [`NUDGE_REACH`] steps).
+    reach: usize,
+    recent: VecDeque<(u64, u64)>,
+    /// The gain a sweep set out from (a call returns there), whether a
+    /// sweep has finished, and samples since the start.
+    home: usize,
+    swept: bool,
+    since_start: u64,
+    /// Windows whose frames are not decided yet, and the good frames of the
+    /// latest [`QUIET_WINDOWS`] decided ones.
+    pending: VecDeque<(u64, u64)>,
+    heard: VecDeque<u64>,
+}
+
+/// The table entry nearest `db`.
+fn nearest(table: &[f64], db: f64) -> usize {
+    (0..table.len())
+        .min_by(|&a, &b| (table[a] - db).abs().total_cmp(&(table[b] - db).abs()))
+        .unwrap_or(0)
 }
 
 impl GainOptimizer {
     /// `table` holds the tuner's gains in 0.1 dB (rtl_tcp's / librtlsdr's
-    /// R820T table). Returns the optimizer and the first gain to set.
-    pub fn new(table: &[u16], rate: f64) -> Option<(Self, f64)> {
+    /// R820T table); `start` is the gain to start at (the one remembered
+    /// from last time), else [`START_DB`]. Returns the optimizer and the
+    /// first gain to set.
+    pub fn new(table: &[u16], rate: f64, start: Option<f64>) -> Option<(Self, f64)> {
         if table.len() < 4 || !rate.is_finite() || rate <= 0.0 {
             return None;
         }
         let table: Vec<f64> = table.iter().map(|&g| f64::from(g) / 10.0).collect();
+        let start = start.filter(|g| g.is_finite());
+        let index = nearest(&table, start.unwrap_or(START_DB));
         let mut optimizer = Self {
             settle: 131_072 + (rate / 5.0) as u64,
             measure: (rate / 2.0) as u64,
             rate,
             skip: 0,
-            index: 0,
+            index,
             phase: Phase::Track,
             acc: Accumulator::default(),
             baseline: None,
@@ -245,15 +290,32 @@ impl GainOptimizer {
             drift: 0,
             strikes: 0,
             since_sweep: 0,
-            note: None,
+            note: Some(match start {
+                Some(_) => format!("前回の {:.1} dB から始めました", table[index]),
+                None => format!("{:.1} dB から始めました", table[index]),
+            }),
             trial: None,
             since_nudge: 0,
             upward: true,
-            recent: std::collections::VecDeque::new(),
+            reach: 1,
+            recent: VecDeque::new(),
+            home: index,
+            swept: false,
+            since_start: 0,
+            pending: VecDeque::new(),
+            heard: VecDeque::new(),
             table,
         };
-        let first = optimizer.start_sweep(None);
+        let first = optimizer.set_index(index);
         Some((optimizer, first))
+    }
+
+    /// An optimizer that sweeps from the start (for the sweep's tests).
+    #[cfg(test)]
+    fn sweeping(table: &[u16], rate: f64) -> (Self, f64) {
+        let (mut optimizer, _) = Self::new(table, rate, None).unwrap();
+        let first = optimizer.start_sweep(None);
+        (optimizer, first)
     }
 
     pub fn status(&self) -> GainStatus {
@@ -272,22 +334,43 @@ impl GainOptimizer {
     fn sweep_points(&self) -> Vec<usize> {
         let mut points: Vec<usize> = SWEEP_DB
             .iter()
-            .map(|&db| {
-                (0..self.table.len())
-                    .min_by(|&a, &b| {
-                        (self.table[a] - db)
-                            .abs()
-                            .total_cmp(&(self.table[b] - db).abs())
-                    })
-                    .unwrap()
-            })
+            .map(|&db| nearest(&self.table, db))
             .collect();
         points.dedup();
         points
     }
 
+    /// Frames counted so far no longer tell about what follows.
+    fn forget_frames(&mut self) {
+        self.pending.clear();
+        self.heard.clear();
+    }
+
+    /// Nothing decoded over the latest [`QUIET_WINDOWS`] windows.
+    fn quiet(&self) -> bool {
+        self.heard.len() == QUIET_WINDOWS && self.heard.iter().sum::<u64>() < MIN_GOOD_FRAMES
+    }
+
+    /// A call started during a sweep: back to the gain it set out from.
+    fn call_off_sweep(&mut self) -> f64 {
+        self.phase = Phase::Track;
+        self.trial = None;
+        self.baseline = None;
+        self.drift = 0;
+        self.strikes = 0;
+        self.since_sweep = 0;
+        self.forget_frames();
+        self.note = Some(format!(
+            "通話が始まったため、探すのをやめて {:.1} dB に戻しました",
+            self.table[self.home]
+        ));
+        self.set_index(self.home)
+    }
+
     fn start_sweep(&mut self, why: Option<&str>) -> f64 {
         let plan = self.sweep_points();
+        self.home = self.index;
+        self.forget_frames();
         self.index = plan[0];
         self.phase = Phase::Sweep {
             plan,
@@ -349,11 +432,15 @@ impl GainOptimizer {
             there > own * (1.0 + NUDGE_MARGIN) && (there - own) * other.1 >= NUDGE_MIN_FRAMES;
         let up = trial.other > trial.home;
         if !better || self.index != trial.home {
-            // Next time the other way.
+            // Next time the other way; after both ways, the other reach.
             self.upward = !up;
+            if !up {
+                self.reach = if self.reach == 1 { NUDGE_REACH } else { 1 };
+            }
             return None;
         }
         self.upward = up;
+        self.reach = 1;
         let (from, to) = (self.table[trial.home], self.table[trial.other]);
         self.note = Some(format!(
             "受信できたフレームが多い {to:.1} dB に移りました（{from:.1} dB から、毎秒 {own:.0} → {there:.0} フレーム）"
@@ -364,11 +451,15 @@ impl GainOptimizer {
         Some(self.set_index(trial.other))
     }
 
-    /// Feeds one block; `idle` means no call is active (a sweep may start).
-    /// Returns a gain (dB) to set now.
+    /// Feeds one block; `idle` means no call is active (a sweep or a trial
+    /// may start; a call calls a sweep off). Returns a gain (dB) to set now.
     pub fn observe(&mut self, w: &Window, idle: bool, count: FrameCount) -> Option<f64> {
         self.since_sweep += w.samples;
         self.since_nudge += w.samples;
+        self.since_start += w.samples;
+        if !idle && matches!(self.phase, Phase::Sweep { .. } | Phase::Count { .. }) {
+            return Some(self.call_off_sweep());
+        }
         if let Some(gain) = self.settle_trial(w.samples, &mut *count) {
             return Some(gain);
         }
@@ -437,14 +528,30 @@ impl GainOptimizer {
                 None
             }
             Phase::Count { .. } => None,
-            Phase::Track => self.track_window(&acc, idle),
+            Phase::Track => self.track_window(&acc, idle, count),
         }
     }
 
-    /// One measurement window while tracking: a trial's step, or clipping
-    /// and drift ([`Self::track`]), or the start of a trial.
-    fn track_window(&mut self, acc: &Accumulator, idle: bool) -> Option<f64> {
+    /// Counts the good frames of the windows whose frames are decided.
+    fn hear(&mut self, span: (u64, u64), count: FrameCount) {
+        self.pending.push_back(span);
+        while let Some(&(from, to)) = self.pending.front() {
+            let Some(frames) = count(from, to) else {
+                break;
+            };
+            self.pending.pop_front();
+            self.heard.push_back(frames);
+            while self.heard.len() > QUIET_WINDOWS {
+                self.heard.pop_front();
+            }
+        }
+    }
+
+    /// One measurement window while tracking: a trial's step, or clipping,
+    /// silence and drift ([`Self::track`]), or the start of a trial.
+    fn track_window(&mut self, acc: &Accumulator, idle: bool, count: FrameCount) -> Option<f64> {
         let span = acc.span.unwrap_or_default();
+        self.hear(span, count);
         if let Some(trial) = self.trial.as_mut() {
             if trial.waited.is_none() && self.index == trial.other {
                 // A call or clipping: back at once, no verdict.
@@ -476,22 +583,31 @@ impl GainOptimizer {
             self.trial = None;
             return Some(gain);
         }
-        let due = self.since_nudge as f64 / self.rate >= NUDGE_EVERY_S;
+        let every = if self.since_start as f64 / self.rate < FAST_NUDGES_S {
+            FAST_NUDGE_EVERY_S
+        } else {
+            NUDGE_EVERY_S
+        };
+        let due = self.since_nudge as f64 / self.rate >= every;
+        // Not before it is known whether anything decodes (a sweep then).
         if self.trial.is_some()
             || !due
             || !idle
             || acc.clipping() > 0
             || self.strikes > 0
             || self.recent.len() < NUDGE_WINDOWS
+            || self.heard.len() < QUIET_WINDOWS
         {
             return None;
         }
-        let other = if (self.upward && self.index + 1 < self.table.len()) || self.index == 0 {
-            self.index + 1
+        let top = self.table.len() - 1;
+        let up = (self.upward && self.index < top) || self.index == 0;
+        let other = if up {
+            (self.index + self.reach).min(top)
         } else {
-            self.index - 1
+            self.index.saturating_sub(self.reach)
         };
-        if other >= self.table.len() {
+        if other == self.index {
             return None;
         }
         self.since_nudge = 0;
@@ -559,6 +675,9 @@ impl GainOptimizer {
             }
             (None, None) => format!("{gain:.1} dB を選びました"),
         });
+        self.swept = true;
+        self.home = index;
+        self.forget_frames();
         self.set_index(index)
     }
 
@@ -602,10 +721,18 @@ impl GainOptimizer {
                 Some(_) => self.drift = 0,
             }
         }
-        if idle && seconds >= RESWEEP_MIN_S && self.drift as f64 / self.rate >= DRIFT_S {
+        // A sweep only while it cannot disturb anything: no call, and
+        // nothing decoding.
+        if !idle || !self.quiet() {
+            return None;
+        }
+        if !self.swept {
+            return Some(self.start_sweep(Some("受信できる波がない")));
+        }
+        if seconds >= RESWEEP_MIN_S && self.drift as f64 / self.rate >= DRIFT_S {
             return Some(self.start_sweep(Some("雑音の量が変わった")));
         }
-        if idle && seconds >= RESWEEP_EVERY_S {
+        if seconds >= RESWEEP_EVERY_S {
             return Some(self.start_sweep(Some("一定時間たった")));
         }
         None
@@ -859,7 +986,7 @@ mod tests {
                 3
             }
         };
-        let (mut opt, mut gain) = GainOptimizer::new(&GAINS_TENTH_DB, RATE).unwrap();
+        let (mut opt, mut gain) = GainOptimizer::sweeping(&GAINS_TENTH_DB, RATE);
         // The gain in force over each 40 ms block, by session time.
         let mut history: Vec<(u64, f64)> = Vec::new();
         let mut now = 0u64;
@@ -892,16 +1019,26 @@ mod tests {
     /// Runs a sweep where the good frames a 40 ms block brings depend on the
     /// gain then in force and on the session time (s); returns the choice.
     fn sweep_with_frames(frames: impl Fn(f64, f64) -> u64) -> (f64, GainOptimizer) {
-        let (gain, opt, _) = drive(60.0, |_| true, frames);
+        let (gain, opt, _) = drive(Start::Sweep, 60.0, |_| true, frames);
         assert_eq!(opt.status().phase, "tracking");
         (gain, opt)
     }
 
+    /// How [`drive`] starts the optimizer.
+    enum Start {
+        /// A sweep from the start (the sweep's own tests).
+        Sweep,
+        /// As the app starts it, at this remembered gain or [`START_DB`].
+        At(Option<f64>),
+    }
+
     /// Runs the optimizer for `seconds`; `idle` and the good frames a 40 ms
     /// block brings depend on the session time (s) (and the frames on the
-    /// gain then in force). Returns the final gain, the optimizer and every
-    /// gain set (time, dB).
+    /// gain then in force). Returns the gain it settled at (a trial under
+    /// way aside), the optimizer and every gain set (time, dB), the first
+    /// gain included.
     fn drive(
+        start: Start,
         seconds: f64,
         idle: impl Fn(f64) -> bool,
         frames: impl Fn(f64, f64) -> u64,
@@ -911,9 +1048,12 @@ mod tests {
             clip_from: 100.0,
             extra: 0.0,
         };
-        let (mut opt, mut gain) = GainOptimizer::new(&GAINS_TENTH_DB, RATE).unwrap();
+        let (mut opt, mut gain) = match start {
+            Start::Sweep => GainOptimizer::sweeping(&GAINS_TENTH_DB, RATE),
+            Start::At(db) => GainOptimizer::new(&GAINS_TENTH_DB, RATE, db).unwrap(),
+        };
         let mut history: Vec<(u64, f64)> = Vec::new();
-        let mut set = Vec::new();
+        let mut set = vec![(0.0, gain)];
         let mut now = 0u64;
         for _ in 0..(seconds / 0.04) as usize {
             now += 40_000;
@@ -934,7 +1074,100 @@ mod tests {
                 set.push((now as f64 / 1e6, g));
             }
         }
-        (gain, opt, set)
+        (settled(&opt), opt, set)
+    }
+
+    /// The gain it is at, a trial under way aside.
+    fn settled(opt: &GainOptimizer) -> f64 {
+        opt.table[opt.trial.as_ref().map_or(opt.index, |t| t.home)]
+    }
+
+    /// Table steps between two gains.
+    fn steps(a: f64, b: f64) -> usize {
+        let index = |g: f64| {
+            GAINS_TENTH_DB
+                .iter()
+                .position(|&t| (f64::from(t) / 10.0 - g).abs() < 0.05)
+                .unwrap()
+        };
+        index(a).abs_diff(index(b))
+    }
+
+    #[test]
+    fn with_frames_decoding_it_never_sweeps_and_moves_in_small_steps() {
+        // Everything from 15 dB on decodes alike, from a remembered gain and
+        // from the default: the gain stays where it started, and the trials
+        // go at most two steps away and come back.
+        let alike = |gain: f64, _: f64| -> u64 { u64::from(gain >= 15.0) * 10 };
+        for (start, expected) in [(Some(40.2), 40.2), (None, START_DB)] {
+            let (gain, opt, set) = drive(Start::At(start), 300.0, |_| true, alike);
+            assert_eq!(set[0].1, expected);
+            assert_eq!(gain, expected, "{set:?}");
+            assert!(set.len() > 10, "trials ran: {set:?}");
+            assert!(
+                set.iter().all(|&(_, g)| steps(g, expected) <= NUDGE_REACH),
+                "{set:?}"
+            );
+            assert_eq!(opt.status().phase, "tracking");
+            assert!(opt.status().note.unwrap().contains("から始めました"));
+        }
+        // Better two steps below a flat stretch: the trials find it.
+        let below = |gain: f64, _: f64| -> u64 {
+            if gain < 15.0 {
+                0
+            } else if gain <= 31.0 {
+                10
+            } else {
+                3
+            }
+        };
+        let (gain, opt, set) = drive(Start::At(None), 60.0, |_| true, below);
+        assert!((15.0..=31.0).contains(&gain), "{set:?}");
+        assert!(
+            set.windows(2).all(|w| steps(w[0].1, w[1].1) <= NUDGE_REACH),
+            "{set:?}"
+        );
+        assert!(opt.status().note.unwrap().contains("に移りました"));
+    }
+
+    #[test]
+    fn nothing_decoding_sweeps_and_a_call_calls_the_sweep_off() {
+        // Nothing on the air: after a few seconds at the start gain, a sweep.
+        let (_, opt, set) = drive(Start::At(Some(29.7)), 6.0, |_| true, |_, _| 0);
+        assert_eq!(opt.status().phase, "sweeping", "{set:?}");
+        assert!(opt.status().note.unwrap().contains("受信できる波がない"));
+        assert!(set.iter().all(|&(t, g)| t > 3.5 || g == 29.7), "{set:?}");
+        // A call starts at 8 s: straight back to the start gain, and no
+        // sweep or trial while it lasts.
+        let (gain, opt, set) = drive(
+            Start::At(Some(29.7)),
+            60.0,
+            |t| t < 8.0,
+            |_, t| {
+                if t >= 8.0 {
+                    10
+                } else {
+                    0
+                }
+            },
+        );
+        assert_eq!(gain, 29.7);
+        assert_eq!(opt.status().phase, "tracking");
+        assert!(opt.status().note.unwrap().contains("通話が始まったため"));
+        let after: Vec<_> = set.iter().filter(|&&(t, _)| t >= 8.0).collect();
+        assert_eq!(after.len(), 1, "{set:?}");
+        assert!(after[0].0 < 8.1, "{set:?}");
+    }
+
+    #[test]
+    fn a_remembered_gain_is_where_it_starts() {
+        let (opt, first) = GainOptimizer::new(&GAINS_TENTH_DB, RATE, Some(40.0)).unwrap();
+        assert_eq!(first, 40.2);
+        assert_eq!(opt.status().phase, "tracking");
+        assert_eq!(opt.status().gain_db, Some(40.2));
+        assert!(opt.status().note.unwrap().starts_with("前回の 40.2 dB"));
+        let (_, first) = GainOptimizer::new(&GAINS_TENTH_DB, RATE, Some(f64::NAN)).unwrap();
+        assert_eq!(first, START_DB);
     }
 
     #[test]
@@ -950,7 +1183,7 @@ mod tests {
                 _ => 9,
             }
         };
-        let (gain, opt, set) = drive(400.0, |_| true, frames);
+        let (gain, opt, set) = drive(Start::Sweep, 400.0, |_| true, frames);
         assert!((31.0..=42.0).contains(&gain), "{gain} {set:?}");
         assert!(opt.status().note.unwrap().contains("に移りました"));
         // Before the change it stayed in the best range (trials return).
@@ -964,20 +1197,23 @@ mod tests {
 
     #[test]
     fn trials_wait_for_quiet_and_equal_frames_keep_the_gain() {
-        // Better frames higher up, but a call is always active after the
-        // sweep: no trials.
+        // Better frames higher up, but a call is active all along: no
+        // trials, the start gain stays.
         let better_above = |gain: f64, _: f64| -> u64 { (gain / 5.0) as u64 };
-        let (_, _, set) = drive(60.0, |_| true, better_above);
-        let swept = set.last().unwrap().1;
-        let (gain, _, set) = drive(200.0, |t| t < 60.0, better_above);
-        assert_eq!(set.last().unwrap().1, swept);
-        assert_eq!(gain, swept);
-        // All decode alike: trials go and come back, the gain stays.
-        let alike = |gain: f64, _: f64| -> u64 { u64::from(gain >= 10.0) * 10 };
-        let (_, _, set) = drive(60.0, |_| true, alike);
-        let swept = set.last().unwrap().1;
-        let (gain, _, _) = drive(300.0, |_| true, alike);
-        assert_eq!(gain, swept);
+        let (gain, _, set) = drive(Start::At(None), 200.0, |_| false, better_above);
+        assert_eq!(set.len(), 1, "{set:?}");
+        assert_eq!(gain, START_DB);
+        // After the sweep, a call from 60 s on: a trial under way returns
+        // at once, and the gain it had then stays.
+        let (home, _, _) = drive(Start::Sweep, 60.0, |_| true, better_above);
+        let (gain, _, set) = drive(Start::Sweep, 200.0, |t| t < 60.0, better_above);
+        let later: Vec<_> = set.iter().filter(|&&(t, _)| t >= 60.0).collect();
+        assert!(
+            later.len() <= 1 && later.iter().all(|&&(t, _)| t < 60.6),
+            "{set:?}"
+        );
+        assert_eq!(gain, home);
+        assert_eq!(set.last().unwrap().1, home);
     }
 
     #[test]
@@ -1016,12 +1252,13 @@ mod tests {
             clip_from: 100.0,
             extra: 0.0,
         };
-        let (mut opt, mut gain) = GainOptimizer::new(&GAINS_TENTH_DB, RATE).unwrap();
-        assert_eq!(opt.status().phase, "sweeping");
-        let set = run(&model, &mut opt, &mut gain, 20.0, true);
+        let (mut opt, mut gain) = GainOptimizer::new(&GAINS_TENTH_DB, RATE, None).unwrap();
         assert_eq!(opt.status().phase, "tracking");
-        // About 11 points at 1.25 s each.
-        assert!(set.len() >= 10, "{set:?}");
+        // Nothing decodes: a sweep after a few seconds, about 11 points at
+        // 1.25 s each.
+        let set = run(&model, &mut opt, &mut gain, 25.0, true);
+        assert_eq!(opt.status().phase, "tracking");
+        assert!(set.len() >= 11, "{set:?}");
         // ADC floor -60 dB; tuner noise -90 + g: 8 dB above needs g ≈ 37.
         assert!((36.0..=41.0).contains(&gain), "{gain}");
         let rise = opt.status().floor_rise_db.unwrap();
@@ -1043,17 +1280,20 @@ mod tests {
             clip_from: 100.0,
             extra: 0.0,
         };
-        let (mut opt, mut gain) = GainOptimizer::new(&GAINS_TENTH_DB, RATE).unwrap();
-        run(&imd, &mut opt, &mut gain, 20.0, true);
+        let (mut opt, mut gain) = GainOptimizer::new(&GAINS_TENTH_DB, RATE, None).unwrap();
+        run(&imd, &mut opt, &mut gain, 25.0, true);
         assert!(gain <= 30.0, "{gain}");
-        // Clipping from 30 dB: the choice stays below.
+        // Clipping from 30 dB: the start gain steps down at once, and the
+        // choice stays below.
         let clip = Model {
             imd_from: 100.0,
             clip_from: 30.0,
             extra: 0.0,
         };
-        let (mut opt, mut gain) = GainOptimizer::new(&GAINS_TENTH_DB, RATE).unwrap();
-        run(&clip, &mut opt, &mut gain, 20.0, true);
+        let (mut opt, mut gain) = GainOptimizer::new(&GAINS_TENTH_DB, RATE, None).unwrap();
+        let set = run(&clip, &mut opt, &mut gain, 1.5, true);
+        assert!(set.first().is_some_and(|&g| g < 30.0), "{set:?}");
+        run(&clip, &mut opt, &mut gain, 25.0, true);
         assert!(gain <= 30.0, "{gain}");
     }
 
@@ -1064,8 +1304,8 @@ mod tests {
             clip_from: 100.0,
             extra: 0.0,
         };
-        let (mut opt, mut gain) = GainOptimizer::new(&GAINS_TENTH_DB, RATE).unwrap();
-        run(&model, &mut opt, &mut gain, 20.0, true);
+        let (mut opt, mut gain) = GainOptimizer::new(&GAINS_TENTH_DB, RATE, None).unwrap();
+        run(&model, &mut opt, &mut gain, 25.0, true);
         let chosen = gain;
         // A strong station appears.
         model.clip_from = chosen - 1.0;
@@ -1082,8 +1322,8 @@ mod tests {
             clip_from: 100.0,
             extra: 0.0,
         };
-        let (mut opt, mut gain) = GainOptimizer::new(&GAINS_TENTH_DB, RATE).unwrap();
-        run(&model, &mut opt, &mut gain, 20.0, true);
+        let (mut opt, mut gain) = GainOptimizer::new(&GAINS_TENTH_DB, RATE, None).unwrap();
+        run(&model, &mut opt, &mut gain, 25.0, true);
         // The floor jumps 10 dB (new interference) for a minute: within five
         // minutes of the sweep nothing happens.
         let louder = Model {

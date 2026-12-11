@@ -42,9 +42,14 @@ test("all 22 frequencies fit the requested RTL-TCP capture", () => {
       ppm: 0,
       bias_tee: false,
       gain_optimize: true,
+      gain_start_db: null,
     },
   });
   assert.equal(makeInput({ ...values, "gain-auto": "max" }, channels).radio.gain_optimize, false);
+  // The gain the automatic gain settled on last time, when it is one.
+  assert.equal(makeInput({ ...values, gain_start: 37.2 }, channels).radio.gain_start_db, 37.2);
+  for (const bad of [Number.NaN, -1, 99, "37.2", null])
+    assert.equal(makeInput({ ...values, gain_start: bad }, channels).radio.gain_start_db, null);
 });
 test("field validation identifies the recoverable control before connecting", () => {
   for (const [field, value] of [
@@ -157,6 +162,7 @@ test("the built-in USB driver gets rate, center, gain and correction only", () =
       ppm: -3,
       bias_tee: false,
       gain_optimize: true,
+      gain_start_db: null,
     },
   });
   for (const [field, patch] of [

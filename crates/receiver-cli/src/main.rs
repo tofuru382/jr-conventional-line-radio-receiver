@@ -132,6 +132,7 @@ fn run() -> Result<()> {
                 reconnect_seconds: 60,
                 bias_tee: false,
                 gain_optimize: false,
+                gain_start_db: None,
             };
             let session = Session::start(Config {
                 input: Input::RtlTcp { radio },
