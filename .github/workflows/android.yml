@@ -137,11 +137,13 @@ jobs:
     # Actions artifacts download only for signed-in GitHub users (and not in
     # the GitHub app), and as a zip that phones' file managers did not always
     # extract. So android-branch builds also go to the "latest-build"
-    # pre-release and the review branch's to "review-build": fixed links to
-    # the APK itself that anyone can download from a phone browser.
+    # pre-release, the review branch's to "review-build" and the selected
+    # improvements' to "selected-build": fixed links to the APK itself that
+    # anyone can download from a phone browser.
     if: >-
       github.event_name == 'push' &&
-      (github.ref == 'refs/heads/android' || github.ref == 'refs/heads/improve/review-items')
+      (github.ref == 'refs/heads/android' || github.ref == 'refs/heads/improve/review-items' ||
+       github.ref == 'refs/heads/improve/selected-items')
     needs: apk
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -161,6 +163,10 @@ jobs:
             tag=latest-build
             title="JR-CLRR 最新ビルド"
             notes="android ブランチの最新ビルド（${GITHUB_SHA::7}）。GitHub にログインしなくてもダウンロードできます。"
+          elif [ "$GITHUB_REF_NAME" = improve/selected-items ]; then
+            tag=selected-build
+            title="JR-CLRR 改善版ビルド"
+            notes="$GITHUB_REF_NAME ブランチの最新ビルド（${GITHUB_SHA::7}）。GitHub にログインしなくてもダウンロードできます。"
           else
             tag=review-build
             title="JR-CLRR 確認用ビルド（PR）"
