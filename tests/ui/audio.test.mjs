@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { AudioPlayer, BandwidthExtender, Leveler, TimedRingSink } from "../../ui/audio.mjs";
+import { AudioPlayer, BandwidthExtender, Leveler, Softener, TimedRingSink } from "../../ui/audio.mjs";
 
 const pcm = Array(320).fill(8000);
 const frame = (index, epoch = 0, channel = "a") => ({ channel, epoch, index, pcm });
@@ -443,4 +443,27 @@ test("bandwidth extension adds a faint 4–7 kHz band that follows the top of th
   assert.ok(Math.abs(kept) < 1, `${kept} dB`);
   // Silence stays silent.
   assert.ok(new BandwidthExtender(rate).process(new Float32Array(4800)).every((v) => v === 0));
+});
+
+test("the softer tone takes about 6 dB off the top of the band and warms the bottom", () => {
+  const rate = 48000;
+  // Steady-state gain of a tone (dB), over the last half of one second.
+  const gain = (f) => {
+    const x = Float32Array.from({ length: rate }, (_, i) => Math.sin((2 * Math.PI * f * i) / rate));
+    const y = new Softener(rate).process(Float32Array.from(x));
+    let px = 0,
+      py = 0;
+    for (let i = rate / 2; i < rate; i++) {
+      px += x[i] * x[i];
+      py += y[i] * y[i];
+    }
+    return 10 * Math.log10(py / px);
+  };
+  const top = gain(3200);
+  assert.ok(top < -4.5 && top > -6.5, `3.2 kHz ${top} dB`);
+  const middle = gain(800);
+  assert.ok(Math.abs(middle) < 1.5, `800 Hz ${middle} dB`);
+  const bottom = gain(150);
+  assert.ok(bottom > 1 && bottom < 2.5, `150 Hz ${bottom} dB`);
+  assert.ok(new Softener(rate).process(new Float32Array(4800)).every((v) => v === 0));
 });

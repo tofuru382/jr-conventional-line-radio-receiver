@@ -1,6 +1,6 @@
 import { makeInput, makeTuning } from "./config.mjs";
 import { buildCatalog } from "./presets.mjs";
-import { AudioPlayer, BandwidthExtender, Leveler, TimedRingSink } from "./audio.mjs";
+import { AudioPlayer, BandwidthExtender, Leveler, Softener, TimedRingSink } from "./audio.mjs";
 import { OperationMonitorView } from "./operation-monitor.mjs";
 import { RoutePicker } from "./route-picker.mjs";
 import { friendlyError } from "./errors.mjs";
@@ -2781,8 +2781,27 @@ function applyLeveling() {
     audioPlayer.extender = $("auto-extend").checked
       ? (audioPlayer.extender ?? new BandwidthExtender(audioPlayer.context.sampleRate))
       : null;
+    audioPlayer.softener = $("auto-soft").checked
+      ? (audioPlayer.softener ?? new Softener(audioPlayer.context.sampleRate))
+      : null;
   }
 }
+// A softer tone (Web Audio playback only; see Softener). Off unless turned
+// on (remembered).
+const softKey = "jr-clrr.soft";
+try {
+  $("auto-soft").checked = localStorage.getItem(softKey) === "on";
+} catch {
+  $("auto-soft").checked = false;
+}
+$("auto-soft").addEventListener("change", () => {
+  try {
+    localStorage.setItem(softKey, $("auto-soft").checked ? "on" : "off");
+  } catch {
+    // The choice still applies now.
+  }
+  applyLeveling();
+});
 // Training-free bandwidth extension of the live audio (Web Audio playback
 // only; see BandwidthExtender). Off unless turned on (remembered).
 const extendKey = "jr-clrr.extend";

@@ -319,6 +319,7 @@ Live playback starts with a 440 ms jitter buffer and schedules PCM continuously 
   - The gaps keep a fifth of the original. On synthetic audio the noise in the gaps fell by 13 dB. It adds 15 ms of delay.
   - `jr-receiver denoise-wave CALL.wav OUT.wav` applies it to a recorded call, to compare by ear.
 - “高域を補う（試験的）” (bandwidth extension) adds 4–7 kHz, which the radio does not carry, made from what it does (2.5–3.8 kHz). A full-wave rectifier makes harmonics, which are added about 20 dB below the top of the received band and follow its level (Web Audio playback only, no training).
+- “音を柔らかく” (softer tone) lowers everything above about 1.8 kHz by 6 dB and raises everything below about 300 Hz by 2 dB, so voices sound warmer and less sharp; nothing is cut off, so the words stay clear (Web Audio playback only).
 
 These adjustments affect monitoring only, not recorded WAV samples.
 Stopping joins the input and processing threads; restarting creates fresh state.

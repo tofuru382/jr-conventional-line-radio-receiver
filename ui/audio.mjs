@@ -201,12 +201,32 @@ class PcmResampler {
   }
 }
 
-// Second-order section (RBJ cookbook), direct form I.
+// Second-order section (RBJ cookbook), direct form I: "high"/"low" pass, or
+// "highshelf"/"lowshelf" by `gainDb` (shelf slope 1).
 class Biquad {
-  constructor(kind, frequency, rate, q = Math.SQRT1_2) {
+  constructor(kind, frequency, rate, q = Math.SQRT1_2, gainDb = 0) {
     const w = (2 * Math.PI * frequency) / rate;
-    const alpha = Math.sin(w) / (2 * q);
     const cos = Math.cos(w);
+    if (kind === "highshelf" || kind === "lowshelf") {
+      const A = 10 ** (gainDb / 40);
+      const alpha = (Math.sin(w) / 2) * Math.SQRT2;
+      const root = 2 * Math.sqrt(A) * alpha;
+      const sign = kind === "highshelf" ? 1 : -1;
+      const b = [
+        A * (A + 1 + sign * (A - 1) * cos + root),
+        -2 * sign * A * (A - 1 + sign * (A + 1) * cos),
+        A * (A + 1 + sign * (A - 1) * cos - root),
+      ];
+      const a0 = A + 1 - sign * (A - 1) * cos + root;
+      this.b = b.map((v) => v / a0);
+      this.a = [
+        (2 * sign * (A - 1 - sign * (A + 1) * cos)) / a0,
+        (A + 1 - sign * (A - 1) * cos - root) / a0,
+      ];
+      this.reset();
+      return;
+    }
+    const alpha = Math.sin(w) / (2 * q);
     const b =
       kind === "high"
         ? [(1 + cos) / 2, -(1 + cos), (1 + cos) / 2]
@@ -275,6 +295,29 @@ export class BandwidthExtender {
       this.gain += ((this.next ?? 0) - this.gain) * 0.0007;
       samples[i] = x + this.gain * made;
     }
+    return samples;
+  }
+}
+
+// A softer tone for live playback (opt-in): the decoded speech is brightest
+// at 2–3.8 kHz, where the codec's buzz and hiss also sit. A high shelf takes
+// 6 dB off above about 1.8 kHz and a low shelf adds 2 dB below about 300 Hz,
+// so voices sound warmer and less sharp; the words stay (nothing is cut
+// off). Works on the output-rate samples, after the bandwidth extension.
+export class Softener {
+  constructor(rate) {
+    this.filters = [
+      new Biquad("highshelf", 1800, rate, Math.SQRT1_2, -6),
+      new Biquad("lowshelf", 300, rate, Math.SQRT1_2, 2),
+    ];
+  }
+  reset() {
+    for (const f of this.filters) f.reset();
+  }
+  /** Softens `samples` (output rate) in place. */
+  process(samples) {
+    const [high, low] = this.filters;
+    for (let i = 0; i < samples.length; i++) samples[i] = low.step(high.step(samples[i]));
     return samples;
   }
 }
@@ -367,6 +410,7 @@ export class AudioPlayer {
     this.resampler = new PcmResampler(context.sampleRate);
     /** Set to a BandwidthExtender to add the band above 4 kHz. */
     this.extender = null;
+    this.softener = null;
     /** Set to a Leveler to even out the loudness of live audio. */
     this.leveler = null;
     this.clearStats();
@@ -402,6 +446,7 @@ export class AudioPlayer {
     this.rate = 1;
     this.resampler.reset();
     this.extender?.reset();
+    this.softener?.reset();
     // Another channel, call or start: not the speaker the leveler measured.
     this.leveler?.pause();
   }
@@ -453,10 +498,12 @@ export class AudioPlayer {
         this.rate = 1;
         this.resampler.reset();
         this.extender?.reset();
+    this.softener?.reset();
       }
       if (gap > 0) {
         this.resampler.reset();
         this.extender?.reset();
+    this.softener?.reset();
       }
       const sampleRate = this.context.sampleRate;
       const startSample = Math.round(at * sampleRate);
@@ -474,6 +521,7 @@ export class AudioPlayer {
       const pcm = this.leveler ? this.leveler.process(frame.pcm) : frame.pcm;
       this.resampler.write(pcm, this.rate, chunk.data);
       this.extender?.process(chunk.data);
+      this.softener?.process(chunk.data);
       this.sink.commit(startSample, chunk);
       this.index = frame.index;
       this.end = end;
