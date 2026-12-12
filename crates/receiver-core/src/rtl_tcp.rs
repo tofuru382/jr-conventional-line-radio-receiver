@@ -578,22 +578,6 @@ impl Reconnecting {
     pub fn reconnecting(&self) -> bool {
         self.inner.is_none()
     }
-    /// Drops the connection and connects again, as a lost one would be
-    /// (see [`crate::session`]'s recovery). False when it would not.
-    pub fn restart(&mut self, cause: String) -> bool {
-        if self.config.reconnect_seconds == 0 || self.inner.is_none() {
-            return false;
-        }
-        self.gain_index = self
-            .inner
-            .take()
-            .and_then(|lost| lost.auto_gain.map(|g| g.index));
-        self.lost_at = Some(Instant::now());
-        self.next_attempt = Instant::now() + Duration::from_millis(500);
-        self.cause = cause;
-        self.failed_attempts = 0;
-        true
-    }
     /// For the status line: the server's tuner and the gain in use.
     pub fn info(&self) -> Option<String> {
         let inner = self.inner.as_ref()?;

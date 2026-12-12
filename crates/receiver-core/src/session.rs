@@ -242,48 +242,6 @@ pub struct Overview {
     #[serde(default)]
     pub input_stalled: bool,
 }
-/// Every channel out of sync this long, after something was received: the
-/// session starts over (see [`Recovery`]). Later tries wait twice as long
-/// each, up to [`RECOVER_MAX`] (nothing on the air, as in a tunnel).
-const RECOVER_AFTER: Duration = Duration::from_secs(15);
-const RECOVER_MAX: Duration = Duration::from_secs(300);
-/// When to start over after every channel lost sync: a frequency correction
-/// walked past what the carrier loops reach, or a tuner in a bad state, keeps
-/// every channel out of sync until 受信停止 → 受信開始 otherwise.
-struct Recovery {
-    last_locked: Option<Duration>,
-    last_try: Option<Duration>,
-    wait: Duration,
-}
-impl Recovery {
-    fn new() -> Self {
-        Self {
-            last_locked: None,
-            last_try: None,
-            wait: RECOVER_AFTER,
-        }
-    }
-    /// About once a second of IQ: whether any channel holds frame sync at
-    /// session time `now` (of the IQ). True when it is time to start over.
-    fn check(&mut self, locked: bool, now: Duration) -> bool {
-        if locked {
-            self.last_locked = Some(now);
-            self.last_try = None;
-            self.wait = RECOVER_AFTER;
-            return false;
-        }
-        // Nothing received yet: nothing to get back.
-        let Some(lost) = self.last_locked else {
-            return false;
-        };
-        if now.saturating_sub(self.last_try.unwrap_or(lost)) < self.wait {
-            return false;
-        }
-        self.last_try = Some(now);
-        self.wait = (self.wait * 2).min(RECOVER_MAX);
-        true
-    }
-}
 /// A live input that delivered nothing for this long is taken as stalled.
 const INPUT_STALE: Duration = Duration::from_millis(1500);
 struct Shared {
@@ -341,18 +299,6 @@ enum Source {
     /// Silence forever, paced at about real time (block count so far).
     #[cfg(test)]
     Endless(u64),
-    /// A recording whose tuner goes off frequency (by `shift_hz`) from
-    /// sample `from` on and stays there until the input is opened again.
-    #[cfg(test)]
-    Detuned {
-        wave: IqWave,
-        /// Samples read so far.
-        read: u64,
-        from: u64,
-        shift_hz: f64,
-        rate: f64,
-        restarts: Arc<std::sync::atomic::AtomicUsize>,
-    },
     /// An R820T-like receiver for the gain optimizer: white noise from the
     /// ADC (-60 dB) plus the tuner's (-90 dB + gain), as fast as it can;
     /// records every gain set (None: back to automatic).
@@ -466,26 +412,6 @@ impl Source {
         }
     }
     /// RTL-TCP reconnection state: (reconnecting, failed attempts, reconnects).
-    /// Opens the input again as if it had been lost (the recovery when every
-    /// channel lost sync). False when this input does not reconnect.
-    fn restart(&mut self, cause: String) -> bool {
-        match self {
-            Self::RtlTcp(s) => s.restart(cause),
-            #[cfg(feature = "usb")]
-            Self::Usb(s) => s.restart(cause),
-            #[cfg(feature = "soapy")]
-            Self::Sdr(s) => s.restart(cause),
-            #[cfg(test)]
-            Self::Gated { source, .. } => source.restart(cause),
-            #[cfg(test)]
-            Self::Detuned { from, restarts, .. } => {
-                *from = u64::MAX;
-                restarts.fetch_add(1, Ordering::Relaxed);
-                true
-            }
-            _ => false,
-        }
-    }
     fn reconnection(&self) -> (bool, u32, u64) {
         match self {
             Self::RtlTcp(s) => (s.reconnecting(), s.failed_attempts, s.reconnects),
@@ -505,31 +431,6 @@ impl Source {
             Self::Usb(s) => s.read(buf, stop).map(Some),
             Self::Wave(w) => {
                 let n = w.read(buf).map_err(|e| e.to_string())?;
-                Ok(if n == 0 { None } else { Some(Read::Samples(n)) })
-            }
-            #[cfg(test)]
-            Self::Detuned {
-                wave,
-                read,
-                from,
-                shift_hz,
-                rate,
-                ..
-            } => {
-                let start = *read;
-                let n = wave.read(buf).map_err(|e| e.to_string())?;
-                *read += n as u64;
-                for (i, s) in buf[..n].iter_mut().enumerate() {
-                    let at = start + i as u64;
-                    if at >= *from {
-                        let phase = std::f64::consts::TAU * *shift_hz * at as f64 / *rate;
-                        let (sin, cos) = (phase.sin() as f32, phase.cos() as f32);
-                        *s = Complex32 {
-                            real: s.real * cos - s.imaginary * sin,
-                            imaginary: s.real * sin + s.imaginary * cos,
-                        };
-                    }
-                }
                 Ok(if n == 0 { None } else { Some(Read::Samples(n)) })
             }
             #[cfg(feature = "soapy")]
@@ -1376,9 +1277,6 @@ fn run(
     let mut calls_checked = (0u64, false);
     let mut afc = crate::afc::Afc::default();
     let mut afc_due = rate as u64;
-    let mut recovery = Recovery::new();
-    // The optimizer's gain while something was last received.
-    let mut locked_gain: Option<f64> = None;
     let mut buf = vec![Complex32::default(); block_samples(rate)];
     // Automatic gain by the noise floor (crate::gain): the user's gain
     // (None: automatic) and choice, and the optimizer once it could start.
@@ -1607,42 +1505,6 @@ fn run(
                         if let Some(correction) = afc.update(&mut errors) {
                             tuning.store(correction.to_bits(), Ordering::Relaxed);
                             crate::lock(shared).frequency_correction = correction;
-                        }
-                        let locked = channels
-                            .iter()
-                            .any(|c| crate::lock(c).status.status.frame_locked);
-                        if locked {
-                            locked_gain = optimizer
-                                .as_ref()
-                                .and_then(|o| o.status().gain_db)
-                                .or(locked_gain);
-                        }
-                        if recovery.check(locked, Duration::from_secs_f64(samples as f64 / rate)) {
-                            // What 受信停止 → 受信開始 does, without the user: the
-                            // frequency correction from zero, the gain from
-                            // where it last received, fresh pipelines, and the
-                            // input opened again (the tuner set up anew).
-                            crate::diag::note(
-                                "全部の波の同期が外れたままのため、周波数補正・ゲイン・入力をやり直します",
-                            );
-                            afc = crate::afc::Afc::default();
-                            tuning.store(0f64.to_bits(), Ordering::Relaxed);
-                            crate::lock(shared).frequency_correction = 0.0;
-                            if let Some(opt) = optimizer.take() {
-                                gain_start = locked_gain.or(opt.status().gain_db).or(gain_start);
-                                if let Some(bank) = channelizer.as_mut() {
-                                    bank.set_measuring(false);
-                                }
-                                crate::lock(shared).gain = None;
-                                optimizer_wanted = optimize && user_gain.is_none();
-                            }
-                            window = (Instant::now(), 0);
-                            sequence += 1;
-                            if let Some(bank) = channelizer.as_mut() {
-                                bank.reset();
-                            }
-                            source.restart("全部の波の同期が外れたまま".into());
-                            continue;
                         }
                     }
                     let elapsed = window.0.elapsed();
@@ -2355,82 +2217,6 @@ mod tests {
         let after = crate::lock(&applied)[13..].to_vec();
         assert_eq!(after.iter().filter(|g| g.is_none()).count(), 1, "{after:?}");
         assert_eq!(after.last(), Some(&None), "{after:?}");
-        session.stop();
-    }
-
-    #[test]
-    fn recovery_starts_over_after_every_channel_lost_sync_and_backs_off() {
-        let at = Duration::from_secs;
-        let mut r = Recovery::new();
-        // Nothing received yet: never.
-        assert!((0..100).all(|s| !r.check(false, at(s))));
-        // Received until 100 s, then nothing: at 115 s, then 30 s and 60 s
-        // after each try (no signal at all), up to five minutes apart.
-        assert!(!r.check(true, at(100)));
-        let tries: Vec<u64> = (101..1500).filter(|&s| r.check(false, at(s))).collect();
-        assert_eq!(&tries[..5], &[115, 145, 205, 325, 565], "{tries:?}");
-        assert!(tries.windows(2).all(|w| w[1] - w[0] <= 300), "{tries:?}");
-        // Sync back: the next loss waits 15 s again.
-        assert!(!r.check(true, at(1500)));
-        assert!(!r.check(false, at(1514)));
-        assert!(r.check(false, at(1515)));
-    }
-
-    /// The whole loop on a real recording (not in the repository): received,
-    /// then every channel off frequency, then started over and received
-    /// again. `JR_TEST_IQ=<IQ WAV, 240 kS/s, 90 s or more> cargo test --
-    /// --ignored every_channel_lost`.
-    #[test]
-    #[ignore]
-    fn every_channel_lost_starts_over_and_receives_again() {
-        let path = std::env::var("JR_TEST_IQ").expect("JR_TEST_IQ");
-        let restarts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let counter = restarts.clone();
-        let channels = crate::presets::resolve("east").unwrap().channels;
-        let session = Session::start_with_source(
-            Config {
-                input: Input::Wave {
-                    path: path.clone(),
-                    center_hz: 352_603_125.0,
-                    fast: true,
-                },
-                channels,
-            },
-            move |_, _| {
-                let wave = IqWave::open(&path).map_err(|e| e.to_string())?;
-                let (rate, center) = (wave.sample_rate, 352_603_125.0);
-                Ok((
-                    Source::Detuned {
-                        wave,
-                        read: 0,
-                        from: (30.0 * rate) as u64,
-                        shift_hz: 2500.0,
-                        rate,
-                        restarts: counter,
-                    },
-                    rate,
-                    center,
-                ))
-            },
-        )
-        .unwrap();
-        let start = Instant::now();
-        loop {
-            let status = session.status(None, false);
-            if !status.running {
-                break;
-            }
-            assert!(start.elapsed() < Duration::from_secs(600));
-            thread::sleep(Duration::from_millis(50));
-        }
-        let status = session.status(None, false);
-        assert_eq!(restarts.load(Ordering::Relaxed), 1);
-        let locked = status
-            .channels
-            .iter()
-            .filter(|c| c.status.frame_locked)
-            .count();
-        assert!(locked >= 3, "{locked} channels in sync at the end");
         session.stop();
     }
 

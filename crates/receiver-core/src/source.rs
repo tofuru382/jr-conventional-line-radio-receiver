@@ -544,19 +544,6 @@ impl Reconnecting {
     pub fn reconnecting(&self) -> bool {
         self.inner.is_none()
     }
-    /// Closes the device and opens it again, as a lost one would be (see
-    /// `crate::session`'s recovery). False when it would not.
-    pub fn restart(&mut self, cause: String) -> bool {
-        if self.config.reconnect_seconds == 0 || self.inner.is_none() {
-            return false;
-        }
-        self.inner = None;
-        self.lost_at = Some(std::time::Instant::now());
-        self.next_attempt = std::time::Instant::now() + std::time::Duration::from_millis(500);
-        self.cause = cause;
-        self.failed_attempts = 0;
-        true
-    }
     pub fn apply(&mut self, control: &Control) -> Result<(), String> {
         control.update_radio(&mut self.config);
         match self.inner.as_mut() {

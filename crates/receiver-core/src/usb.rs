@@ -440,11 +440,6 @@ impl Usb {
     pub fn reconnecting(&self) -> bool {
         self.rx.is_none()
     }
-    /// Lets the dongle go and opens it again, as a lost one would be (see
-    /// [`crate::session`]'s recovery). False when it would not.
-    pub fn restart(&mut self, cause: String) -> bool {
-        self.config.reconnect_seconds > 0 && self.rx.is_some() && self.lose(cause).is_ok()
-    }
     /// Applies a tuning change now and to every later reconnection.
     pub fn apply(&mut self, control: &crate::source::Control) -> Result<(), String> {
         if let Some(gain) = control.gain_db {
