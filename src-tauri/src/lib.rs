@@ -401,6 +401,11 @@ async fn capture_iq(
         overview.sample_rate,
     ));
     session.capture_iq(path.clone(), seconds.unwrap_or(10.0))?;
+    // The diagnosis beside it (same name, .txt): the state now and the
+    // notes so far, such as how every channel lost sync.
+    if let Err(e) = std::fs::write(path.with_extension("txt"), session.diagnostic_report()) {
+        receiver_core::diag::note(format!("診断を保存できませんでした：{e}"));
+    }
     Ok(path.to_string_lossy().into_owned())
 }
 /// Saves every call's IQ to the recordings folder's IQ subfolder while

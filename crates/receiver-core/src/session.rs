@@ -242,6 +242,97 @@ pub struct Overview {
     #[serde(default)]
     pub input_stalled: bool,
 }
+/// Every channel out of sync, after something was received: noted (with
+/// what each channel and the input saw) after [`LOST_NOTE_AFTER_S`] and then
+/// every [`LOST_NOTE_EVERY_S`], and when sync returns, so that a capture's
+/// diagnosis (`Session::diagnostic_report`) shows how it was lost.
+const LOST_NOTE_AFTER_S: f64 = 5.0;
+const LOST_NOTE_EVERY_S: f64 = 60.0;
+#[derive(Default)]
+struct LostSync {
+    received: bool,
+    /// Since when (session seconds) and when the next note is due.
+    lost: Option<(f64, f64)>,
+}
+impl LostSync {
+    /// About once a second of IQ: whether any channel holds frame sync at
+    /// session time `now` (s). Returns a note to write; `report` describes
+    /// what is seen.
+    fn check(&mut self, locked: bool, now: f64, report: impl FnOnce() -> String) -> Option<String> {
+        if locked {
+            self.received = true;
+            let (since, next) = self.lost.take()?;
+            return (next > since + LOST_NOTE_AFTER_S).then(|| {
+                format!(
+                    "同期が戻りました（全部の波の同期なし {:.0} 秒のあと）",
+                    now - since
+                )
+            });
+        }
+        if !self.received {
+            return None;
+        }
+        let (since, next) = self.lost.get_or_insert((now, now + LOST_NOTE_AFTER_S));
+        if now < *next {
+            return None;
+        }
+        let since = *since;
+        *next = now + LOST_NOTE_EVERY_S;
+        Some(format!(
+            "全部の波の同期なし {:.0} 秒：{}",
+            now - since,
+            report()
+        ))
+    }
+}
+/// What the input and every channel see while none holds sync.
+fn lost_sync_report(
+    channels: &[Arc<Mutex<Channel>>],
+    shared: &Mutex<Shared>,
+    source: &Source,
+    correction: f64,
+) -> String {
+    let mut text = {
+        let s = crate::lock(shared);
+        format!(
+            "入力 {} / 再接続中 {} / 取りこぼし {} / 不正ブロック {} / 周波数補正 {:+.0} Hz / ゲイン {}",
+            source.info().unwrap_or_default(),
+            s.reconnection.0,
+            s.overflows,
+            s.invalid_blocks,
+            correction,
+            s.gain
+                .as_ref()
+                .map(|g| format!(
+                    "{} dB（{}{}）",
+                    g.gain_db.map_or("—".into(), |d| format!("{d:.1}")),
+                    g.phase,
+                    g.note.as_ref().map_or(String::new(), |n| format!("・{n}"))
+                ))
+                .unwrap_or_else(|| "手動/従来".into()),
+        )
+    };
+    for (i, c) in channels.iter().enumerate() {
+        let c = crate::lock(c);
+        let st = &c.status.status;
+        if i == 0 {
+            text += &format!(" / 広帯域 {:.1} dBFS", st.input_dbfs);
+        }
+        text += &format!(
+            "\n  {}: 波 {:.1} dBFS 搬送波 {} 誤差 {:+.0} Hz 補正 {:+.0} Hz EVM {:.0}% フレーム {} 落とした {}{}",
+            c.status.config.label,
+            st.channel_dbfs,
+            if st.carrier_locked { "同期" } else { "なし" },
+            st.frequency_error_hz,
+            st.applied_correction_hz,
+            st.evm_percent,
+            st.frames,
+            c.status.dropped_blocks,
+            c.status.error.as_ref().map_or(String::new(), |e| format!(" 停止: {e}")),
+        );
+    }
+    text
+}
 /// A live input that delivered nothing for this long is taken as stalled.
 const INPUT_STALE: Duration = Duration::from_millis(1500);
 struct Shared {
@@ -475,6 +566,51 @@ impl Source {
     }
 }
 impl Session {
+    /// The state now and the kept notes ([`crate::diag::history`]): written
+    /// next to a diagnostic IQ capture, so that one capture taken when
+    /// something is wrong shows how it came about.
+    pub fn diagnostic_report(&self) -> String {
+        let o = self.status(None, false);
+        let mut text = format!(
+            "JR-CLRR 診断 {}\n状態 {}（受信中 {}・再接続中 {}・入力停止 {}・再接続 {} 回・失敗 {} 回）\n入力 {} / {:.0} Hz・{:.0} S/s（実測 {:.0}）/ 取りこぼし {} / 不正ブロック {}\n周波数補正 {:+.1} Hz / ゲイン {:?}\nエラー {:?} / 設定のエラー {:?}\n",
+            crate::diag::now("%Y-%m-%dT%H:%M:%SZ"),
+            o.state,
+            o.running,
+            o.reconnecting,
+            o.input_stalled,
+            o.reconnects,
+            o.reconnect_failures,
+            o.source_info.unwrap_or_default(),
+            o.center_hz,
+            o.sample_rate,
+            o.input_rate,
+            o.source_overflows,
+            o.invalid_blocks,
+            o.frequency_correction_hz,
+            o.gain,
+            o.error,
+            o.control_error,
+        );
+        for c in &o.channels {
+            let st = &c.status;
+            text += &format!(
+                "  {}: 同期 {} 搬送波 {} 波 {:.1} dBFS 誤差 {:+.0} Hz 補正 {:+.0} Hz EVM {:.0}% フレーム {} 落とした {} やり直し {}{}\n",
+                c.config.label,
+                st.frame_locked,
+                st.carrier_locked,
+                st.channel_dbfs,
+                st.frequency_error_hz,
+                st.applied_correction_hz,
+                st.evm_percent,
+                st.frames,
+                c.dropped_blocks,
+                c.restarts,
+                c.error.as_ref().map_or(String::new(), |e| format!(" 停止: {e}")),
+            );
+        }
+        text += "--- 記録 ---\n";
+        text + &crate::diag::history()
+    }
     pub fn start(config: Config) -> Result<Self, String> {
         Self::start_with_source(config, Source::open)
     }
@@ -1277,6 +1413,7 @@ fn run(
     let mut calls_checked = (0u64, false);
     let mut afc = crate::afc::Afc::default();
     let mut afc_due = rate as u64;
+    let mut lost = LostSync::default();
     let mut buf = vec![Complex32::default(); block_samples(rate)];
     // Automatic gain by the noise floor (crate::gain): the user's gain
     // (None: automatic) and choice, and the optimizer once it could start.
@@ -1505,6 +1642,14 @@ fn run(
                         if let Some(correction) = afc.update(&mut errors) {
                             tuning.store(correction.to_bits(), Ordering::Relaxed);
                             crate::lock(shared).frequency_correction = correction;
+                        }
+                        let locked = channels
+                            .iter()
+                            .any(|c| crate::lock(c).status.status.frame_locked);
+                        if let Some(note) = lost.check(locked, samples as f64 / rate, || {
+                            lost_sync_report(channels, shared, &source, afc.correction())
+                        }) {
+                            crate::diag::note(note);
                         }
                     }
                     let elapsed = window.0.elapsed();
@@ -2218,6 +2363,27 @@ mod tests {
         assert_eq!(after.iter().filter(|g| g.is_none()).count(), 1, "{after:?}");
         assert_eq!(after.last(), Some(&None), "{after:?}");
         session.stop();
+    }
+
+    #[test]
+    fn lost_sync_is_noted_after_five_seconds_then_every_minute_and_when_back() {
+        let mut lost = LostSync::default();
+        let report = || "見えているもの".to_string();
+        // Nothing received yet: no note.
+        assert!((0..30).all(|t| lost.check(false, t as f64, report).is_none()));
+        assert!(lost.check(true, 30.0, report).is_none());
+        let notes: Vec<(u32, String)> = (31..200)
+            .filter_map(|t| lost.check(false, t as f64, report).map(|n| (t, n)))
+            .collect();
+        assert_eq!(notes.iter().map(|n| n.0).collect::<Vec<_>>(), [36, 96, 156]);
+        assert!(notes[0]
+            .1
+            .starts_with("全部の波の同期なし 5 秒：見えているもの"));
+        let back = lost.check(true, 200.0, report).unwrap();
+        assert!(back.contains("169 秒"), "{back}");
+        // A short loss (under five seconds) is not noted at all.
+        assert!((201..204).all(|t| lost.check(false, t as f64, report).is_none()));
+        assert!(lost.check(true, 204.0, report).is_none());
     }
 
     /// A pulled cable: the input stops delivering. The channels' last
